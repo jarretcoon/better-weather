@@ -44,10 +44,12 @@ def risk_at(lat: float, lon: float) -> dict[str, Any]:
     """Day 1-3 categorical risk at the point, plus day-1 tornado/wind/hail odds."""
     days: list[dict[str, Any]] = []
     notes: list[str] = []
+    errors: list[http.FetchError] = []
     for day in (1, 2, 3):
         try:
             fetched = _outlook(day, "cat")
         except http.FetchError as exc:
+            errors.append(exc)
             notes.append(f"Day {day} outlook unavailable ({exc})")
             continue
         features = (fetched.data or {}).get("features") or []
@@ -88,4 +90,6 @@ def risk_at(lat: float, lon: float) -> dict[str, Any]:
                                  "intensity": [f for f in flags if f]}
             entry["hazards"] = hazards
         days.append(entry)
+    if not days:  # nothing was checked: a failure, not an empty answer that reads as "no risk"
+        raise errors[-1]
     return {"days": days, "notes": notes, "source": "NOAA Storm Prediction Center"}

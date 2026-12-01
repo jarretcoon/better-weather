@@ -15,7 +15,7 @@ from typing import Any
 from . import http, units
 from .clock import now_utc
 from .places import Place
-from .sources import acis, nws
+from .sources import acis, nws, openmeteo
 
 AIR_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
@@ -66,7 +66,7 @@ def air(place: Place, clock: str) -> dict[str, Any]:
     params = {"latitude": round(place.lat, 2), "longitude": round(place.lon, 2),
               "current": ",".join(current), "hourly": "us_aqi,european_aqi,pm2_5,uv_index",
               "timezone": "auto", "forecast_days": 2}
-    fetched = http.get_json(AIR_URL, params, ttl=30 * 60, max_stale=6 * 3600)
+    fetched = openmeteo.get_json(AIR_URL, params, ttl=30 * 60, max_stale=6 * 3600)
     data = fetched.data or {}
     cur = data.get("current") or {}
     tz = units.zone(data.get("timezone"), data.get("utc_offset_seconds"))
@@ -120,7 +120,7 @@ def _peak(hourly: dict[str, Any], key: str, now: Any, tz: Any, clock: str) -> di
         v = units.num(value)
         if dt is None or v is None:
             continue
-        dt = dt.replace(tzinfo=tz)
+        dt = units.in_zone(dt, tz)
         if now - timedelta(hours=1) <= dt <= now + timedelta(hours=24) and (best is None or v > best[0]):
             best = (v, dt)
     if best is None:

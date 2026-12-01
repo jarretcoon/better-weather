@@ -47,6 +47,7 @@ def isolated(request: pytest.FixtureRequest):
     cache.use_memory_cache_for_tests()
     from better_weather.core.sources import intl_alerts
     intl_alerts._feeds.clear()  # the in-process copies of MeteoAlarm's feeds
+    intl_alerts._unanswered.clear()
     nws.forget_failures()
     if live:
         http.set_transport_for_tests(None, no_sleep=False)

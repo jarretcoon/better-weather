@@ -66,7 +66,8 @@ def run(raw_args: str) -> str:
             return r.get("card") or _alerts_text(r)
         if sub == "severe":
             r = report.severe(places.resolve(rest), s.units, s.clock)
-            return f"{r['place']['name']} severe weather\n{r.get('summary', '')}"
+            warnings = "".join(f"\n{n}" for n in r.get("notes") or [] if n.startswith("⚠️"))
+            return f"{r['place']['name']} severe weather\n{r.get('summary', '')}{warnings}"
         if sub in {"radar", "satellite"}:
             loop = rest.lower().startswith("loop")
             where = rest[4:].strip() if loop else rest

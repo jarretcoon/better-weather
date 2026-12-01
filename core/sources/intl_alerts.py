@@ -30,6 +30,7 @@ FEED_FRESH = 10 * 60
 FEED_KEEP = 30 * 60
 _feeds: dict[str, tuple[float, dict[str, Any]]] = {}  # url -> (when MeteoAlarm answered, time.time(); the feed)
 _refreshing: set[str] = set()
+_unanswered: set[str] = set()  # feeds MeteoAlarm didn't answer for last time: a saved copy is standing in
 _feeds_lock = threading.Lock()
 logger = logging.getLogger(__name__)
 
@@ -46,10 +47,14 @@ _LEVELS = {"1": "green", "2": "yellow", "3": "orange", "4": "red"}
 _CA_SEVERITY = {"warning": "Severe", "watch": "Moderate", "advisory": "Minor", "statement": "Minor"}
 
 
-def canada(lat: float, lon: float) -> list[dict[str, Any]]:
+def canada_fetch(lat: float, lon: float) -> http.Fetched:
     d = 0.02
     bbox = f"{lon - d:.3f},{lat - d:.3f},{lon + d:.3f},{lat + d:.3f}"
-    data = http.get_json(ECCC, {"f": "json", "limit": 200, "bbox": bbox}, ttl=120, max_stale=10 * 60).data or {}
+    return http.get_json(ECCC, {"f": "json", "limit": 200, "bbox": bbox}, ttl=120, max_stale=10 * 60)
+
+
+def canada(lat: float, lon: float, fetched: http.Fetched | None = None) -> list[dict[str, Any]]:
+    data = (fetched or canada_fetch(lat, lon)).data or {}
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for f in data.get("features") or []:
@@ -137,7 +142,16 @@ def _names_in(area: str, names: list[str]) -> bool:
 def _download(url: str) -> tuple[float, dict[str, Any]]:
     """(when MeteoAlarm answered, the feed): a saved copy keeps its own time."""
     fetched = http.get_json(url, ttl=FEED_FRESH, max_stale=FEED_KEEP)
+    _answered(url, not fetched.stale)
     return fetched.fetched_at, fetched.data or {}
+
+
+def _answered(url: str, ok: bool) -> None:
+    with _feeds_lock:
+        if ok:
+            _unanswered.discard(url)
+        else:
+            _unanswered.add(url)
 
 
 def _keep(url: str, copy: tuple[float, dict[str, Any]]) -> None:
@@ -151,6 +165,7 @@ def _refresh(url: str) -> None:
     try:
         _keep(url, _download(url))
     except Exception as exc:  # the older copy keeps answering until FEED_KEEP; after that a visitor waits again
+        _answered(url, False)
         logger.warning("MeteoAlarm refresh of %s failed: %s", url, exc)
     finally:
         with _feeds_lock:
@@ -180,7 +195,8 @@ def europe(country: str, lat: float, lon: float, names: Iterable[str | None] = (
     wanted = [n for n in (_area_key(x) for x in names) if len(n) >= 3]
     named: list[dict[str, Any]] = []
     unmapped = 0  # active warnings with no map area: a spot can't be called clear while any exist
-    fetched_at, data = _feed(METEOALARM.format(slug=slug))
+    url = METEOALARM.format(slug=slug)
+    fetched_at, data = _feed(url)
     exact: list[dict[str, Any]] = []
     big: list[dict[str, Any]] = []
     counts: dict[str, int] = {}
@@ -224,4 +240,5 @@ def europe(country: str, lat: float, lon: float, names: Iterable[str | None] = (
             "country_counts": counts,
             "has_shapes": has_shapes, "exact": unmapped == 0,
             "age_min": max(0, round((time.time() - fetched_at) / 60)),
+            "stale": url in _unanswered,
             "country": slug.replace("-", " ").title(), "source": "MeteoAlarm (EUMETNET)"}

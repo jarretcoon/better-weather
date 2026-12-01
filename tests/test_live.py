@@ -46,8 +46,21 @@ def test_live_severe_and_alerts():
     assert "count" in _call("weather_alerts", state="IA")
 
 
+def _failed(result):
+    return [c for c in result["checks"] if not c["ok"]]
+
+
+def _all_unreachable(result):
+    return bool(_failed(result)) and all(any(s in str(c.get("detail")) for s in _UNREACHABLE) for c in _failed(result))
+
+
 def test_live_doctor():
     result = commands.doctor()
+    if _all_unreachable(result):
+        time.sleep(20)
+        result = commands.doctor()
+        if _all_unreachable(result):
+            pytest.skip(f"doctor: source unreachable from this runner ({_failed(result)})")
     assert result["ok"], json.dumps(result, indent=1, default=str)
 
 

@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from . import http, places, units
+from . import http, places, report, units
 from .clock import now_utc
 from .places import Place
 from .sources import iem, nws, openmeteo
@@ -60,23 +60,79 @@ def faa_code(icao: str) -> str:
     raise http.FetchError(f"{AWC}/airport", f"no FAA code found for {icao}")
 
 
-def _ceiling_ft(clouds: list[dict[str, Any]]) -> int | None:
+def _ceiling_ft(clouds: list[dict[str, Any]], vert_vis: Any = None) -> int | None:
     bases = [units.num(c.get("base")) for c in clouds or [] if c.get("cover") in {"BKN", "OVC", "OVX"}]
-    bases = [b for b in bases if b is not None]
-    return int(min(bases)) if bases else None
+    bases.append(units.num(vert_vis))  # a sky hidden by fog or snow: how far up one can see is its ceiling
+    known = [b for b in bases if b is not None]
+    return int(min(known)) if known else None
 
 
-def _category(visib: Any, ceiling: int | None) -> str:
+def _metar_vert_vis(report: dict[str, Any]) -> float | None:
+    """A METAR's vertical visibility comes in hundreds of feet (VV002 -> 2) beside an OVX layer already in feet:
+    only without that layer is it worth converting."""
+    if any(c.get("cover") == "OVX" and c.get("base") is not None for c in report.get("clouds") or []):
+        return None
+    value = units.num(report.get("vertVis"))
+    return None if value is None else value * 100
+
+
+def _taf_vert_vis(group: dict[str, Any]) -> Any:
+    """A TAF group's vertical visibility (feet), when it's its own: AWC carries the fog's into later groups that
+    state ordinary clouds, which would read as fog long after it has lifted."""
+    clouds = group.get("clouds") or []
+    return group.get("vertVis") if not clouds or any(c.get("cover") == "OVX" for c in clouds) else None
+
+
+def _category(visib: Any, ceiling: int | None) -> str | None:
+    """The flight category; *ceiling* None means none. Without a visibility only a very low ceiling settles it."""
     vis = units.num(str(visib).rstrip("+")) if visib is not None else None
-    vis = 10.0 if vis is None else vis
     ceil = 99999 if ceiling is None else ceiling
-    if ceil < 500 or vis < 1:
+    if ceil < 500 or (vis is not None and vis < 1):
         return "LIFR"
+    if vis is None:
+        return None
     if ceil < 1000 or vis < 3:
         return "IFR"
     if ceil <= 3000 or vis <= 5:
         return "MVFR"
     return "VFR"
+
+
+_CATEGORIES = ("VFR", "MVFR", "IFR", "LIFR")  # best to worst
+_PASSING = ("TEMPO", "PROB")  # TAF groups that state only what changes for a while
+
+
+def _states_sky(group: dict[str, Any]) -> bool:
+    return bool(group.get("clouds")) or _taf_vert_vis(group) is not None
+
+
+def _merged_category(group: dict[str, Any], base: dict[str, Any]) -> str | None:
+    """*group*'s category, with what it doesn't state taken from *base*; None when neither says enough."""
+    vis = group.get("visib") if group.get("visib") not in (None, "") else base.get("visib")
+    sky = group if _states_sky(group) else base
+    cat = _category(vis, _ceiling_ft(sky.get("clouds") or [], _taf_vert_vis(sky)))
+    return cat if cat == "LIFR" or _states_sky(sky) else None  # an unstated sky isn't a clear one
+
+
+def _taf_category(group: dict[str, Any], prevailing: list[dict[str, Any]]) -> str | None:
+    """A TEMPO or PROB group leaves out what stays as it is: that comes from the prevailing forecast over the same
+    hours, the worst of it when that changes meanwhile."""
+    if group.get("fcstChange") not in _PASSING:
+        return _merged_category(group, group)
+    start, end = group.get("timeFrom") or 0, group.get("timeTo") or float("inf")
+    bases = []
+    for i, base in enumerate(prevailing):
+        after = prevailing[i + 1] if i + 1 < len(prevailing) else None
+        # each holds until the next has taken over (a BECMG has when its change is complete: timeBec)
+        until = (after.get("timeBec") or after.get("timeFrom")) if after else base.get("timeTo")
+        if (base.get("timeFrom") or 0) < end and (until or float("inf")) > start:
+            bases.append(base)
+    found = [_merged_category(group, base) for base in bases or [{}]]
+    if "LIFR" in found:
+        return "LIFR"
+    if None in found:
+        return None
+    return max((c for c in found if c), key=_CATEGORIES.index)
 
 
 def _wind(wdir: Any, wspd: Any, wgst: Any) -> str | None:
@@ -105,13 +161,13 @@ def airport(code: str, units_: str, clock: str) -> dict[str, Any]:
     observed = datetime.fromtimestamp(int(m["obsTime"]), UTC) if m.get("obsTime") else None
     tz = units.zone(_airport_zone(icao, m.get("lat"), m.get("lon")))
     now = now_utc().astimezone(tz)
-    ceiling = _ceiling_ft(m.get("clouds") or [])
+    ceiling = _ceiling_ft(m.get("clouds") or [], _metar_vert_vis(m))
     cat = m.get("fltCat") or _category(m.get("visib"), ceiling)
     result: dict[str, Any] = {
         "airport": f"{icao} ({m.get('name') or ''})".replace(" ()", ""),
         "now": {k: v for k, v in {
             "observed": units.day_clock(observed.astimezone(tz), clock, now) if observed else None,
-            "flight_category": f"{cat}: {CATEGORY_MEANING.get(cat, '')}".rstrip(": "),
+            "flight_category": f"{cat}: {CATEGORY_MEANING.get(cat, '')}".rstrip(": ") if cat else None,
             "temp": units.temp(m.get("temp"), units_),
             "wind": _wind(m.get("wdir"), m.get("wspd"), m.get("wgst")),
             "visibility_mi": m.get("visib"),
@@ -159,21 +215,23 @@ def _taf(icao: str, tz: Any, clock: str, now: datetime) -> list[dict[str, Any]]:
     if not rows:
         return []
     periods = []
-    for f in rows[0].get("fcsts") or []:
+    groups = rows[0].get("fcsts") or []
+    prevailing = [g for g in groups if g.get("fcstChange") not in _PASSING]
+    for f in groups:
         start = datetime.fromtimestamp(int(f["timeFrom"]), UTC).astimezone(tz) if f.get("timeFrom") else None
         end = datetime.fromtimestamp(int(f["timeTo"]), UTC).astimezone(tz) if f.get("timeTo") else None
         if end is not None and end < now:
             continue
-        ceiling = _ceiling_ft(f.get("clouds") or [])
+        ceiling = _ceiling_ft(f.get("clouds") or [], _taf_vert_vis(f))
         periods.append({k: v for k, v in {
             "from": ("now" if start <= now else units.day_clock(start, clock, now)) if start else None,
             "to": units.day_clock(end, clock, now) if end else None,
             "type": {"FM": None, "TEMPO": "temporarily", "BECMG": "becoming", "PROB": "possibly"}.get(
                 str(f.get("fcstChange") or "FM"), f.get("fcstChange")),
             "chance_pct": f.get("probability"),
-            "flight_category": _category(f.get("visib"), ceiling),
+            "flight_category": _taf_category(f, prevailing),
             "wind": _wind(f.get("wdir"), f.get("wspd"), f.get("wgst")),
-            "visibility_mi": f.get("visib"),
+            "visibility_mi": None if f.get("visib") == "" else f.get("visib"),
             "ceiling_ft": ceiling,
             "weather": f.get("wxString"),
         }.items() if v is not None})
@@ -230,7 +288,7 @@ def arrival(place: Place, arrive: str | None, units_: str, clock: str) -> dict[s
         dt = units.parse_time(stamp)
         if dt is None:
             continue
-        gap = abs((dt.replace(tzinfo=tz) - when).total_seconds())
+        gap = abs((units.in_zone(dt, tz) - when).total_seconds())
         if best is None or gap < best[0]:
             best = (gap, i)
     if best is None or best[0] > 3 * 3600:
@@ -256,11 +314,15 @@ def arrival(place: Place, arrive: str | None, units_: str, clock: str) -> dict[s
     if place.maybe_us:
         try:
             fetched = nws.alerts_at(place.lat, place.lon)
-            result["alerts_there_now"] = [a["event"] for a in nws.normalize_alerts(fetched.data)]
-            if iem.is_copy(fetched.data):
-                result["notes"] = [iem.LIMITS]
+            events = [a["event"] for a in nws.normalize_alerts(fetched.data)]
+            old = report.stale_alerts_note("NWS alerts", fetched)
+            if events or not old:  # an empty list from a saved copy would read as "none there now"
+                result["alerts_there_now"] = events
+            notes = [n for n in (old, iem.LIMITS if iem.is_copy(fetched.data) else None) if n]
+            if notes:
+                result["notes"] = notes
         except http.FetchError:
-            result["notes"] = ["Couldn't check alerts at the destination"]
+            result["notes"] = ["⚠️ Couldn't check alerts at the destination"]
     return result
 
 

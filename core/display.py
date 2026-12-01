@@ -202,6 +202,7 @@ def forecast_card(r: dict[str, Any]) -> str:
             day = h["_day"] if isinstance(h.get("_day"), bool) else _daytime(h.get("time"))
             lines.append(f"{h.get('time')} {icon(h.get('sky'), day)} {_deg(h.get('temp'))}"
                          f"{_chance(h.get('precip_chance_pct'))}")
+        lines.extend(n for n in r.get("notes") or [] if n.startswith("⚠️"))
         return "\n".join(lines)
     lines = [f"**{name}** · forecast"]
     if r.get("periods"):

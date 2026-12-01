@@ -9,6 +9,7 @@ import os
 import re
 import tempfile
 import threading
+import unicodedata
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -113,6 +114,12 @@ def _label(result: dict[str, Any]) -> str:
         return f"{name}, {_STATE_NAMES.get(admin1.lower(), admin1)}"
     if admin1 and admin1 != name:
         return f"{name}, {admin1}, {country}" if country else f"{name}, {admin1}"
+    # "Victoria, MT" reads as Montana: a country whose code is also a US state or Canadian province is spelled out
+    spelled = str(result.get("country") or "")
+    taken = country in US_STATES or country in CA_PROVINCES
+    if spelled and taken and country != "US" and country not in _TERRITORIES:
+        same = _folded(spelled).removeprefix("the ") == _folded(name).removeprefix("the ")
+        return name if same else f"{name}, {spelled}"
     return f"{name}, {country}" if country else name
 
 
@@ -133,8 +140,9 @@ def _from_result(result: dict[str, Any], kind: str, note: str | None = None) -> 
 def _state_code(text: str) -> str | None:
     """'IA', 'ia', 'Iowa', 'puerto rico' -> the US state or territory code; anything else -> None."""
     q = text.strip().rstrip(".")
-    if len(q) == 2 and q.upper() in US_STATES:
-        return q.upper()
+    letters = q.replace(".", "")  # "D.C.", "N.Y."
+    if len(letters) == 2 and letters.upper() in US_STATES:
+        return letters.upper()
     return _STATE_NAMES.get(q.lower())
 
 
@@ -149,10 +157,15 @@ def _plain(name: Any) -> str:
     return " ".join(str(name or "").lower().replace(".", " ").split())
 
 
+def _folded(name: Any) -> str:
+    """_plain without accents: 'montreal' is Montréal."""
+    return "".join(c for c in unicodedata.normalize("NFKD", _plain(name)) if not unicodedata.combining(c))
+
+
 def _same_name(a: Any, b: Any) -> bool:
     """'St Paul' and 'Saint Paul', 'Ft Myers' and 'Fort Myers', 'Mt Vernon' and 'Mt. Vernon' are one name."""
     def canon(name: Any) -> list[str]:
-        words = _plain(name).split()
+        words = _folded(name).split()
         return [_SHORT_WORDS.get(words[0], words[0]), *words[1:]] if words else []
     return canon(a) == canon(b)
 
@@ -240,8 +253,15 @@ def _search(text: str) -> Place:
         raise PlaceError(f"Couldn't find a place called '{text}'.",
                          "Try 'City, ST', a ZIP code, an airport code like KDSM, or coordinates.")
     if qualifiers:
-        filtered = sorted((r for r in results if all(_matches(r, q) for q in qualifiers)),
-                          key=lambda r: not _town(r))  # the town before its airport
+        filtered = []
+        if len(qualifiers) > 1 and len(qualifiers[-1]) == 2:
+            # "Delhi, Ontario, CA" (our own labels): the last pair of letters is the country, not California
+            cc, rest = qualifiers[-1].upper(), qualifiers[:-1]
+            filtered = sorted((r for r in results if str(r.get("country_code") or "").upper() == cc
+                               and all(_matches(r, q) for q in rest)), key=lambda r: not _town(r))
+        if not filtered:
+            filtered = sorted((r for r in results if all(_matches(r, q) for q in qualifiers)),
+                              key=lambda r: not _town(r))  # the town before its airport
         if filtered:
             return _from_result(filtered[0], "search")
         if state:
@@ -287,6 +307,44 @@ def _with_state_comma(text: str) -> str | None:
     for n in (2, 1):
         if len(words) > n and _state_code(" ".join(words[-n:])):
             return f"{' '.join(words[:-n])}, {' '.join(words[-n:])}"
+    return None
+
+
+def split_region(text: str) -> list[tuple[str, str]]:
+    """The ways the end of a comma-less name can be read as a region, longest first: 'toronto on' ->
+    [('toronto', 'on')], 'vancouver british columbia' -> [('vancouver', 'british columbia'), ('vancouver british',
+    'columbia')]. Which reading is right is for in_region() to say."""
+    if "," in text:
+        return []
+    words = text.split()
+    return [(" ".join(words[:-n]), " ".join(words[-n:])) for n in (3, 2, 1) if len(words) > n]
+
+
+def in_region(result: dict[str, Any], region: str) -> bool:
+    """Is this search result in the region the words name? Only a US state or territory, a Canadian province, a
+    country shorthand, or a first-level region or country spelled out in full: never a prefix, so 'kansas city'
+    can't turn into Kansas somewhere in a region that starts with 'city'."""
+    q = " ".join(region.lower().split()).rstrip(".")
+    code = _state_code(q)
+    if code:
+        return _in_state(result, code)
+    country = str(result.get("country_code") or "").upper()
+    admin1 = str(result.get("admin1") or "").lower()
+    if len(q) == 2 and q.upper() in CA_PROVINCES:
+        return country == "CA" and admin1 == CA_PROVINCES[q.upper()].lower()
+    if q in _COUNTRY_ALIASES:
+        return country == _COUNTRY_ALIASES[q]
+    return bool(q) and q in {admin1, str(result.get("country") or "").lower()}
+
+
+def _in_named_region(text: str) -> Place | None:
+    """'toronto on', 'london ontario', 'paris france': for a name the plain search didn't find."""
+    for head, region in split_region(text):
+        # the name must be the one typed: the search also matches beginnings ("north" finds Northampton)
+        named = sorted((r for r in _geocode(head) if _same_name(r.get("name"), head) and in_region(r, region)),
+                       key=lambda r: not _town(r))
+        if named:
+            return _from_result(named[0], "search")
     return None
 
 
@@ -491,6 +549,12 @@ def resolve(text: str | None = None, lat: Any = None, lon: Any = None, *, _depth
 
     try:
         place = _search(raw)
+        # "hamilton on" also matches the start of a village's name in Tasmania: a province meant Canada
+        if (raw.split()[-1].upper() in CA_PROVINCES and (place.country or "").upper() != "CA"
+                and not _same_name(place.name.split(",")[0], raw)):
+            named = _in_named_region(raw)
+            if named is not None:
+                return named
         # "ord" typed in lower case: a 3-letter word that is also a US airport code, when the search went abroad
         if _IATA.match(raw) and raw.islower() and (place.country or "").upper() not in ("US", *_TERRITORIES):
             airport = _us_airport(raw)
@@ -498,6 +562,12 @@ def resolve(text: str | None = None, lat: Any = None, lon: Any = None, *, _depth
                 return airport
         return place
     except PlaceError:
+        try:
+            place = _in_named_region(raw)  # "toronto on", "paris france" typed without a comma
+        except PlaceError:
+            place = None
+        if place is not None:
+            return place
         # "kdsm" typed in lower case: give the airport reading a chance before giving up.
         if len(raw) == 4 and raw.isalnum() and not _ICAO.match(raw):
             airport = _airport(raw.upper())

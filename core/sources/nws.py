@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 import time
 from typing import Any
@@ -269,11 +270,24 @@ def alerts_in_area(area: str) -> http.Fetched:
                          ttl=http.TTL_ALERTS, max_stale=10 * 60)
 
 
-def normalize_alerts(data: Any, *, text_limit: int = 3000) -> list[dict[str, Any]]:
+# A VTEC code saying its event was upgraded or cancelled. api.weather.gov still lists these, as messageType "Alert"
+# with an end days out and a "has been replaced" headline.
+_VTEC_GONE = re.compile(r"/?[OTEX]\.(UPG|CAN)\.")
+
+
+def _gone(params: dict[str, Any]) -> bool:
+    vtec = params.get("VTEC") or []
+    return bool(vtec) and all(_VTEC_GONE.match(str(v)) for v in vtec)
+
+
+def normalize_alerts(data: Any, *, text_limit: int = 3000, replaced: bool = False) -> list[dict[str, Any]]:
     """Active alerts, de-duplicated (an update replaces the alert it references), most urgent first.
 
     Updates are kept: NWS re-issues an ongoing warning as an "Update", and dropping updates
-    (as some tools do) silently loses warnings that are still in effect."""
+    (as some tools do) silently loses warnings that are still in effect.
+
+    Events the NWS has upgraded or cancelled are left out; `replaced` keeps them for the push watcher, which
+    tells "upgraded" and "cancelled" from them."""
     features = (data or {}).get("features") or []
     superseded: set[str] = set()
     for feature in features:
@@ -291,9 +305,11 @@ def normalize_alerts(data: Any, *, text_limit: int = 3000) -> list[dict[str, Any
             continue
         if p.get("status") not in (None, "Actual") or p.get("messageType") == "Cancel":
             continue
+        params = p.get("parameters") or {}
+        if not replaced and _gone(params):
+            continue
         seen.add(ident)
         event = str(p.get("event") or "Alert")
-        params = p.get("parameters") or {}
         nws_headline = (params.get("NWSheadline") or [None])[0]
         details = {k: ", ".join(map(str, params[k])) for k in _DETAIL_KEYS if params.get(k)}
         description = (p.get("description") or "").strip()

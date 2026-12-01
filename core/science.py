@@ -12,6 +12,7 @@ import numpy as np
 from . import http, thermo, units
 from .clock import now_utc
 from .places import Place
+from .sources import openmeteo
 
 URL = "https://api.open-meteo.com/v1/forecast"
 LEVELS = (1000, 975, 950, 925, 900, 850, 800, 750, 700, 650, 600, 550, 500, 450, 400, 350, 300, 250, 200, 150, 100)
@@ -27,9 +28,10 @@ def _fetch(place: Place, model: str) -> dict[str, Any]:
                   for v in ("temperature", "dew_point", "wind_speed", "wind_direction", "geopotential_height")]
     surface = "temperature_2m,dew_point_2m,surface_pressure,wind_speed_10m,wind_direction_10m,cape"
     hourly = surface + "," + ",".join(level_vars)
-    return http.get_json(URL, {"latitude": round(place.lat, 2), "longitude": round(place.lon, 2), "hourly": hourly,
-                               "models": MODELS[model][0], "forecast_days": 3, "timezone": "auto",
-                               "wind_speed_unit": "ms"}, ttl=60 * 60, max_stale=6 * 3600).data or {}
+    return openmeteo.get_json(URL, {"latitude": round(place.lat, 2), "longitude": round(place.lon, 2),
+                                    "hourly": hourly, "models": MODELS[model][0], "forecast_days": 3,
+                                    "timezone": "auto", "wind_speed_unit": "ms"},
+                              ttl=60 * 60, max_stale=6 * 3600).data or {}
 
 
 def _uv(speed: float, direction: float) -> tuple[float, float]:
@@ -118,7 +120,7 @@ def _pick(data: dict[str, Any], hours_ahead: int | None, at_peak: bool) -> tuple
     tz = units.zone(data.get("timezone"), data.get("utc_offset_seconds"))
     hour = now_utc().astimezone(tz).replace(minute=0, second=0, microsecond=0)
     stamps = [units.parse_time(s) for s in hourly.get("time") or []]
-    future = [i for i, s in enumerate(stamps) if s is not None and s.replace(tzinfo=tz) >= hour]
+    future = [i for i, s in enumerate(stamps) if s is not None and units.in_zone(s, tz) >= hour]
     if not future:
         return -1, None
     idx = future[0]
@@ -188,7 +190,7 @@ def sounding(place: Place, units_: str, clock: str, *, model: str = "gfs", hours
 
     out: dict[str, Any] = {
         "place": place.public(), "model": MODELS[model][1],
-        "valid": units.day_clock(valid.replace(tzinfo=tz), clock, now) if (valid := stamps[idx]) else None,
+        "valid": units.day_clock(units.in_zone(valid, tz), clock, now) if (valid := stamps[idx]) else None,
         "reading": read,
         "parcels": {"surface_based": parcel(r["sb"]), "mixed_layer_100hPa": parcel(r["ml"]),
                     "most_unstable": parcel(r["mu"])},
