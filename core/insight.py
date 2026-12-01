@@ -10,7 +10,7 @@ from typing import Any
 from . import http, units
 from .clock import now_utc
 from .places import Place
-from .sources import nws
+from .sources import nws, openmeteo
 
 ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
@@ -224,7 +224,7 @@ def best_time(place: Place, activity: Any, units_: str, clock: str, days: int = 
     name = activity_name(activity)
     rule = ACTIVITIES[name]
     days = max(1, min(int(days or 3), 7))
-    fetched = http.get_json(FORECAST_URL, {
+    fetched = openmeteo.get_json(FORECAST_URL, {
         "latitude": round(place.lat, 2), "longitude": round(place.lon, 2), "hourly": HOURLY,
         "forecast_days": days + 2, "past_days": 1, "timezone": "auto", "wind_speed_unit": "kmh"},
         ttl=30 * 60, max_stale=6 * 3600)
@@ -238,7 +238,7 @@ def best_time(place: Place, activity: Any, units_: str, clock: str, days: int = 
         if dt is None:
             continue
         row = {k: (v[i] if i < len(v) else None) for k, v in hourly.items() if isinstance(v, list)}
-        row["dt"] = dt.replace(tzinfo=tz)
+        row["dt"] = units.in_zone(dt, tz)
         rows.append(row)
     horizon = now + timedelta(days=days)
     scored = []
@@ -298,7 +298,8 @@ def _windows(scored: list[tuple[dict[str, Any], int, list[str]]], min_hours: int
     windows: list[list[Any]] = []
     current: list[Any] = []
     for item in scored:
-        if item[1] >= good and (not current or item[0]["dt"] - current[-1][0]["dt"] <= timedelta(hours=1)):
+        # by timestamp: subtracting two clock times in one zone counts 1 AM to 3 AM as two hours on a DST night
+        if item[1] >= good and (not current or item[0]["dt"].timestamp() - current[-1][0]["dt"].timestamp() <= 3600):
             current.append(item)
             continue
         if len(current) >= min_hours:

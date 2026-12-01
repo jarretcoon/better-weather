@@ -22,9 +22,9 @@ def test_severe_names_the_other_alerts_too(monkeypatch):
         _alert("a3", "Severe Thunderstorm Watch", "2026-11-25T00:30:00-05:00", "2026-11-25T06:00:00-05:00"),
     ]}
     monkeypatch.setattr(report, "_nws_lookup", lambda place, notes: ({"tz": "America/New_York"}, True))
-    monkeypatch.setattr(report.nws, "alerts_at", lambda lat, lon: SimpleNamespace(data=alerts))
+    monkeypatch.setattr(report.nws, "alerts_at", lambda lat, lon: SimpleNamespace(data=alerts, stale=False))
     monkeypatch.setattr(report.spc, "risk_at", lambda lat, lon: {"days": []})
-    monkeypatch.setattr(report.openmeteo, "forecast", lambda *a, **k: SimpleNamespace(data={}))
+    monkeypatch.setattr(report.openmeteo, "forecast", lambda *a, **k: SimpleNamespace(data={}, stale=False))
     monkeypatch.setattr(report, "_place_tz", lambda place, point, om: ZoneInfo("America/New_York"))
     clock.freeze_for_tests(datetime(2026, 11, 25, 6, 10, tzinfo=UTC))  # 1:10 AM EST; the autouse fixture resets it
     place = Place(name="Hatteras, NC", lat=35.219, lon=-75.69, country="US", region="North Carolina",

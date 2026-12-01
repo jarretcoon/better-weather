@@ -138,6 +138,12 @@ def parse_time(value: Any) -> datetime | None:
         return None
 
 
+def in_zone(dt: datetime, tz: tzinfo) -> datetime:
+    """A source's time in *tz*: one without an offset is already that zone's clock, one with an offset is converted
+    (sources/openmeteo.py gives the second 1 AM of a fall-back night its offset)."""
+    return dt.replace(tzinfo=tz) if dt.tzinfo is None else dt.astimezone(tz)
+
+
 def clock(dt: datetime, fmt: str = "12h") -> str:
     if fmt == "24h":
         return f"{dt.hour:02d}:{dt.minute:02d}"

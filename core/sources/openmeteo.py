@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import timedelta, timezone
 from typing import Any
 
-from .. import http
+from .. import http, units
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
@@ -26,6 +28,38 @@ DAILY_VARS = (
 
 def _round(value: float, places: int = 2) -> float:
     return round(float(value), places)
+
+
+def local_times(data: Any) -> Any:
+    """Open-Meteo writes every time of an answer with ONE offset (utc_offset_seconds: the zone's offset today),
+    whatever the date, so past a DST change its "local" times are an hour off. Rewritten here to the zone's own clock
+    in the same shape; only the second 1 AM of a fall-back night keeps its offset, so it isn't read as the first."""
+    if not isinstance(data, dict) or not data.get("timezone") or data.get("utc_offset_seconds") is None:
+        return data
+    offset = int(data["utc_offset_seconds"])
+    zone = units.zone(str(data["timezone"]), offset)
+    sent = timezone(timedelta(seconds=offset))
+
+    def local(stamp: Any) -> Any:
+        dt = units.parse_time(stamp)
+        if dt is None or dt.tzinfo is not None or "T" not in stamp:  # a plain date stays as it is
+            return stamp
+        there = dt.replace(tzinfo=sent).astimezone(zone)
+        return (there if there.fold else there.replace(tzinfo=None)).isoformat(timespec="minutes")
+
+    out = dict(data)
+    for name in ("current", "minutely_15", "hourly", "daily"):
+        block = out.get(name)
+        if isinstance(block, dict):
+            out[name] = block | {key: [local(v) for v in value] if isinstance(value, list) else local(value)
+                                 for key, value in block.items() if key in ("time", "sunrise", "sunset")}
+    return out
+
+
+def get_json(url: str, params: dict[str, Any], *, ttl: float, max_stale: float) -> http.Fetched:
+    """http.get_json for an Open-Meteo answer with times in it: every one on the place's clock (local_times)."""
+    fetched = http.get_json(url, params, ttl=ttl, max_stale=max_stale)
+    return replace(fetched, data=local_times(fetched.data))
 
 
 def timezone_at(lat: float, lon: float) -> str | None:
@@ -51,7 +85,7 @@ def forecast(lat: float, lon: float, days: int = 7, past_days: int = 0) -> http.
     }
     if past_days:
         params["past_days"] = max(0, min(int(past_days), 92))
-    return http.get_json(FORECAST_URL, params, ttl=http.TTL_MODEL, max_stale=12 * 3600)
+    return get_json(FORECAST_URL, params, ttl=http.TTL_MODEL, max_stale=12 * 3600)
 
 
 def geocode(name: str, count: int = 10) -> list[dict[str, Any]]:

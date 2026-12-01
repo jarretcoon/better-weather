@@ -192,8 +192,9 @@ def _flat(text: Any, limit: int | None = None) -> str:
     return flat[:limit].rsplit(" ", 1)[0] + "…"
 
 
-# VTEC actions that mean the event is over or has been replaced by another one. (The NWS's feed sends CAN and UPG as
-# "Cancel" messages, which nws.normalize_alerts drops and /alerts/active doesn't list: those alerts just vanish.)
+# VTEC actions that mean the event is over or has been replaced by another one. (The NWS lists CAN and UPG notices as
+# ordinary alerts, so the watcher asks nws.normalize_alerts for them; "Cancel" messages are dropped there, and an
+# alert ended that way just vanishes.)
 _OVER = {"CAN": "was cancelled", "UPG": "was replaced by a stronger alert", "EXP": "has expired"}
 MISSES_BEFORE_ENDED = 2  # an alert must be missing from 2 checks in a row before we say it ended
 ENDED = "has ended or expired"
@@ -321,7 +322,7 @@ def check(config: dict[str, Any], state: dict[str, Any], *,
                   for f in (fetched.data or {}).get("features") or []}
     current: dict[str, dict[str, Any]] = {}
     over: dict[str, str] = {}
-    for alert in nws.normalize_alerts(fetched.data):
+    for alert in nws.normalize_alerts(fetched.data, replaced=True):
         key, action = event_key(alert, raw_params.get(alert["id"]))
         if action is None:  # no VTEC: follow references so an update keeps the key it was pushed under
             refs = set(alert.get("references") or []) | {alert["id"]}
@@ -404,7 +405,7 @@ def _rows(hourly: dict[str, Any], now: Any) -> list[dict[str, Any]]:
         if dt is None:
             continue
         row = {k: (v[i] if i < len(v) else None) for k, v in hourly.items() if isinstance(v, list)}
-        row["dt"] = dt.replace(tzinfo=now.tzinfo)
+        row["dt"] = units.in_zone(dt, now.tzinfo)
         out.append(row)
     return out
 

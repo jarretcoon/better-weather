@@ -27,14 +27,23 @@ CREATE TABLE IF NOT EXISTS http_cache (
 
 # Nothing older than this is worth keeping, whatever the caller's max_stale.
 MAX_KEEP_SECONDS = 45 * 24 * 3600
+# A long-running server (many places, big feeds) would grow without bound: it's pruned as it writes, and held to a size.
+MAX_BYTES = 200 * 1024 * 1024
+PRUNE_EVERY_S = 3600
+PRUNE_EVERY_WRITES = 200
+# Over the size, entries this small go last: grid lookups and place searches cost little and are counted on in outages.
+SMALL_BYTES = 16 * 1024
 
 
 class Cache:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
         self._lock = threading.Lock()
+        self._writes = 0
+        self._pruned = time.monotonic()
         with self._lock:
             self._conn.execute(_SCHEMA)
+            self._conn.execute("CREATE INDEX IF NOT EXISTS http_cache_fetched ON http_cache (fetched)")
             self._conn.commit()
 
     def get(self, key: str) -> tuple[int, str, float] | None:
@@ -59,15 +68,40 @@ class Cache:
                     (key, status, body, stamp),
                 )
                 self._conn.commit()
+                self._writes += 1
+                due = self._writes >= PRUNE_EVERY_WRITES or time.monotonic() - self._pruned >= PRUNE_EVERY_S
+            if due:
+                self.prune()
         except sqlite3.Error:
             logger.debug("better-weather: cache write failed", exc_info=True)
 
-    def prune(self, older_than: float = MAX_KEEP_SECONDS) -> int:
+    def prune(self, older_than: float = MAX_KEEP_SECONDS, max_bytes: int | None = None) -> int:
+        """Drop what's too old, then, over *max_bytes*, the oldest entries (big ones first) down to 80% of it."""
         cutoff = time.time() - older_than
+        limit = MAX_BYTES if max_bytes is None else max_bytes
         with self._lock:
-            cur = self._conn.execute("DELETE FROM http_cache WHERE fetched < ?", (cutoff,))
+            self._writes, self._pruned = 0, time.monotonic()
+            removed = self._conn.execute("DELETE FROM http_cache WHERE fetched < ?", (cutoff,)).rowcount or 0
+            if self._used_bytes() > limit:
+                # measured by the bodies; the page count above is only the cheap test for whether to look
+                rows = self._conn.execute(
+                    "SELECT key, LENGTH(body) FROM http_cache ORDER BY LENGTH(body) < ?, fetched", (SMALL_BYTES,)
+                ).fetchall()
+                excess = sum(size for _, size in rows) - limit * 8 // 10
+                for key, size in rows:
+                    if excess <= 0:
+                        break
+                    self._conn.execute("DELETE FROM http_cache WHERE key = ?", (key,))
+                    excess -= size
+                    removed += 1
             self._conn.commit()
-            return cur.rowcount or 0
+            return removed
+
+    def _used_bytes(self) -> int:
+        """The database's pages in use (a deleted entry's pages are reused, so the file stops growing here)."""
+        pages, free, size = (int(self._conn.execute(f"PRAGMA {name}").fetchone()[0])
+                             for name in ("page_count", "freelist_count", "page_size"))
+        return (pages - free) * size
 
     def clear(self) -> None:
         with self._lock:

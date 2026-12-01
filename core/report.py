@@ -7,7 +7,7 @@ something fell back (stale copy, other source, missing data), so nothing fails s
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from time import monotonic
@@ -182,6 +182,15 @@ def _stale_note(label: str, fetched: http.Fetched | None, notes: list[str]) -> N
         notes.append(f"⚠️ {text}" if fetched.age_seconds >= STALE_WARN_S else text)
 
 
+def stale_alerts_note(label: str, fetched: http.Fetched | None) -> str | None:
+    """The ⚠️ line for alerts from a saved copy (the service didn't answer). However young, a copy can lack a warning
+    issued since, so the answer carrying it never says "no alerts" with a ✅."""
+    if fetched is None or not fetched.stale:
+        return None
+    return (f"⚠️ {label} could not be refreshed: this is a saved copy from {_ago(fetched.age_seconds / 60)}, "
+            "so newer alerts may be missing")
+
+
 def _sun_up(at: datetime, lat: float | None, lon: float | None) -> bool | None:
     """Whether the sun is up at *at* (the middle of an hour) at the place: sunrise and sunset (the top of the disc on
     the horizon, with refraction), worked out locally. None without a place."""
@@ -221,7 +230,7 @@ def _om_hours(om: http.Fetched | None, fmt: _Fmt, count: int, lat: float | None 
         dt = units.parse_time(stamp)
         if dt is None:
             continue
-        dt = dt.replace(tzinfo=fmt.tz)
+        dt = units.in_zone(dt, fmt.tz)
         if dt < fmt.now.replace(minute=0, second=0, microsecond=0):
             continue
 
@@ -397,7 +406,10 @@ def now(place: Place, units_: str, clock: str) -> dict[str, Any]:
     if obs and (obs.get("age_min") or 0) <= nws.MAX_OBS_AGE_MIN:
         feels_c = next((v for v in (obs.get("wind_chill_c"), obs.get("heat_index_c")) if v is not None), None)
         if feels_c is None:
-            feels_c = units.heat_or_chill_c(obs.get("temp_c"), obs.get("rh"), obs.get("wind_kmh"))
+            # a report without wind mustn't drop the wind chill: the model's wind stands in, as for "wind" below
+            wind_kmh = obs.get("wind_kmh")
+            feels_c = units.heat_or_chill_c(obs.get("temp_c"), obs.get("rh"),
+                                            om_current.get("wind_speed_10m") if wind_kmh is None else wind_kmh)
         wind = units.wind(obs.get("wind_dir"), obs.get("wind_kmh"), obs.get("gust_kmh"), units_)
         if wind is None:  # some stations leave wind out of a report: the model's, rather than no wind at all
             wind = units.wind(om_current.get("wind_direction_10m"), om_current.get("wind_speed_10m"),
@@ -467,9 +479,11 @@ def now(place: Place, units_: str, clock: str) -> dict[str, Any]:
     alerts_checked = False
     if al is not None:
         alerts = _compact_alerts(nws.normalize_alerts(al.data), fmt)
-        alerts_checked = True
+        old = stale_alerts_note("NWS alerts", al)
+        alerts_checked = old is None
         sources.append(iem.SOURCE if iem.is_copy(al.data) else "NWS alerts")
-        _stale_note("NWS alerts", al, notes)
+        if old:
+            notes.append(old)
         if iem.is_copy(al.data):
             notes.append(COPY_NOTE)
     elif intl_job is None:
@@ -692,7 +706,9 @@ def alerts(place: Place | None, area: str | None, clock: str) -> dict[str, Any]:
         label = place.name
         tz = units.zone((point or {}).get("timeZone") or place.timezone)
         unsure = not known and place.country is None and iem.is_copy(fetched.data)
-    _stale_note("NWS alerts", fetched, notes)
+    old = stale_alerts_note("NWS alerts", fetched)
+    if old:
+        notes.append(old)
     fmt = _Fmt("us", clock, tz)
     items = nws.normalize_alerts(fetched.data)
     for item in items:
@@ -725,9 +741,9 @@ def alerts(place: Place | None, area: str | None, clock: str) -> dict[str, Any]:
         "checked": units.clock(fmt.now, fmt.clock),
         "source": iem.SOURCE if iem.is_copy(fetched.data) else "National Weather Service",
         "notes": notes,
-        "_exact": not unsure,
+        "_exact": not (unsure or old),
     }
-    if not items and not unsure:
+    if not items and not (unsure or old):
         result["summary"] = f"No active NWS alerts for {label}."
     return display.card_first(display.strip_private(_clean(result)) | {"count": len(items), "alerts": result["alerts"]},
                               display.alerts_card(result))
@@ -746,7 +762,9 @@ def _intl_alerts(place: Place, clock: str) -> dict[str, Any]:
     fmt = _Fmt("us", clock, units.zone(place.timezone))
     country = (place.country or "").upper()
     if country == "CA":
-        items = intl_alerts.canada(place.lat, place.lon)
+        fetched = intl_alerts.canada_fetch(place.lat, place.lon)
+        items = intl_alerts.canada(place.lat, place.lon, fetched)
+        old = stale_alerts_note("Environment Canada alerts", fetched)
         for a in items:
             _mark_upcoming(a, fmt)
             _iso_times(a, fmt)
@@ -754,8 +772,8 @@ def _intl_alerts(place: Place, clock: str) -> dict[str, Any]:
                 a[key] = fmt.at(a.get(key))
         out = {"where": place.name, "place": place.public(), "count": len(items), "alerts": [_clean(a) for a in items],
                "checked": units.clock(fmt.now, fmt.clock), "source": "Environment and Climate Change Canada",
-               "_exact": True}
-        if not items:
+               "notes": [old] if old else [], "_exact": old is None}
+        if not items and not old:
             out["summary"] = f"No active Environment Canada alerts for {place.name}."
         return out
     if country in intl_alerts.EU_SLUGS:
@@ -772,10 +790,12 @@ def _intl_alerts(place: Place, clock: str) -> dict[str, Any]:
         elsewhere = (counts.get("orange", 0) + counts.get("red", 0)
                      - sum(1 for a in found if a.get("level") in ("orange", "red")))
         notes = []
-        if eu["age_min"] > FEED_WARN_MIN:  # the last copy answers while a new one downloads, or when it can't
+        # the last copy answers while a new one downloads, or when it can't
+        old = eu["stale"] or eu["age_min"] > FEED_WARN_MIN
+        if old:
             notes.append(f"⚠️ MeteoAlarm's list is from {_ago(eu['age_min'])}; newer warnings may be missing")
         if eu["exact"]:  # every active warning had a map area, so "none here" is a real answer
-            if not found:
+            if not found and not old:
                 notes.append(f"No active warning in {eu['country']} covers this exact spot.")
             if elsewhere:
                 notes.append(f"{elsewhere} orange/red warning(s) elsewhere in {eu['country']}.")
@@ -787,7 +807,7 @@ def _intl_alerts(place: Place, clock: str) -> dict[str, Any]:
                 "alerts": [_clean(a) for a in found],
                 "orange_and_red_in_country": [_clean(a) for a in big],
                 "country_counts": eu["country_counts"], "checked": units.clock(fmt.now, fmt.clock),
-                "source": eu["source"], "notes": notes, "_exact": bool(eu["exact"])}
+                "source": eu["source"], "notes": notes, "_exact": bool(eu["exact"]) and not old}
     if country in nws.NWS_COUNTRIES:
         why = ("⚠️ This spot is outside the National Weather Service's forecast zones (offshore or a remote "
                "island), so official alerts weren't checked.")
@@ -825,6 +845,13 @@ def _offset_of_first_alert(data: Any) -> tzinfo:
 
 # --- severe -----------------------------------------------------------------------------------
 
+# What a severe answer can be missing, as its summary names it.
+NO_WARNINGS = "official watches and warnings"
+OLD_WARNINGS = "current watches and warnings (only a saved copy)"
+NO_SPC = "the SPC outlook"
+NO_MODEL = "the model forecast"
+
+
 def severe(place: Place, units_: str, clock: str) -> dict[str, Any]:
     notes: list[str] = [place.note] if place.note else []
     jobs = _Jobs()
@@ -840,13 +867,28 @@ def severe(place: Place, units_: str, clock: str) -> dict[str, Any]:
     fmt = _Fmt(units_, clock, _place_tz(place, point, om))
 
     result: dict[str, Any] = {"place": place.public(), "as_of": units.clock(fmt.now, fmt.clock)}
+    failed: list[str] = []  # what should have been read and wasn't
+    old = stale_alerts_note("NWS alerts", al)
+    if old:
+        notes.append(old)
+        failed.append(OLD_WARNINGS)
+    elif al is None and (point or not known):
+        failed.append(NO_WARNINGS)
+    if al is not None and iem.is_copy(al.data):
+        notes.append(COPY_NOTE)
+    if in_spc_area:
+        got = {d.get("day") for d in (risk or {}).get("days", [])}
+        if not got:
+            failed.append(NO_SPC)
+        else:
+            failed += [f"the day {n} SPC outlook" for n in (1, 2, 3) if n not in got]
     if risk:
         for day in risk.get("days", []):
             day["valid_from"] = fmt.at(day.get("valid_from"))
             day["valid_to"] = fmt.at(day.get("valid_to"))
             day.pop("issued", None)
             if day.pop("stale_copy", False):
-                notes.append(f"Day {day['day']} outlook could not be refreshed; showing an older copy")
+                notes.append(f"⚠️ Day {day['day']} outlook could not be refreshed; showing an older copy")
         result["spc_outlook"] = risk.get("days", [])
         notes.extend(risk.get("notes", []))
     elif not in_spc_area and known:
@@ -891,13 +933,14 @@ def severe(place: Place, units_: str, clock: str) -> dict[str, Any]:
             dt = units.parse_time(stamp)
             if dt is None:
                 continue
-            dt = dt.replace(tzinfo=fmt.tz)
+            dt = units.in_zone(dt, fmt.tz)
             if start <= dt <= end:
                 window.append((i, dt))
         cape = hourly.get("cape") or []
         gust = hourly.get("wind_gusts_10m") or []
         code = hourly.get("weather_code") or []
-        if window:
+        # hours without a weather code say nothing about thunderstorms: that isn't "none"
+        if any(i < len(code) and code[i] is not None for i, _ in window):
             best_cape = max(window, key=lambda w: units.num(cape[w[0]] if w[0] < len(cape) else 0) or 0)
             best_gust = max(window, key=lambda w: units.num(gust[w[0]] if w[0] < len(gust) else 0) or 0)
             thunder = [w for w in window if w[0] < len(code) and (units.num(code[w[0]]) or 0) >= 95]
@@ -910,12 +953,17 @@ def severe(place: Place, units_: str, clock: str) -> dict[str, Any]:
                 "first_thunder": units.day_clock(thunder[0][1], fmt.clock, fmt.now) if thunder else None,
                 "source": "Open-Meteo model guidance",
             })
+    model_read = "model_next_48h" in result
+    if model_read:
+        _stale_note("Open-Meteo", om, notes)
+    else:
+        failed.append(NO_MODEL)
     result["notes"] = notes
-    result["summary"] = severe_text(result, alerts_checked=al is not None)
-    result["sources"] = [s for s in ("NOAA Storm Prediction Center" if risk else None,
+    result["summary"] = severe_text(result, alerts_checked=al is not None and old is None, failed=failed)
+    result["sources"] = [s for s in ("NOAA Storm Prediction Center" if result.get("spc_outlook") else None,
                                       (iem.SOURCE if iem.is_copy(al.data) else "NWS alerts") if al is not None
                                       else None,
-                                      "Open-Meteo" if om is not None else None) if s]
+                                      "Open-Meteo" if model_read else None) if s]
     return _clean(result)
 
 
@@ -923,7 +971,8 @@ def _is_storm(alert: dict[str, Any]) -> bool:
     return any(word in alert["event"].lower() for word in SEVERE_EVENTS)
 
 
-def severe_text(r: dict[str, Any], alerts_checked: bool = True) -> str:
+def severe_text(r: dict[str, Any], alerts_checked: bool = True, failed: Sequence[str] = ()) -> str:
+    """The summary: what the sources that answered show, then the ones in *failed*, by name."""
     lines = []
     for a in [*(r.get("storm_alerts") or []), *(r.get("other_alerts") or [])]:
         mark = "🚨" if a.get("life_threatening") else "⚠️"
@@ -939,8 +988,16 @@ def severe_text(r: dict[str, Any], alerts_checked: bool = True) -> str:
     m = r.get("model_next_48h") or {}
     if m.get("thunderstorm_hours"):
         lines.append(f"Models show thunderstorms starting around {m.get('first_thunder')}")
-    if lines:
-        return "\n".join(lines)
-    if alerts_checked:
-        return "No severe weather signals found."
-    return "Models show no thunderstorms in the next 48 hours (official warnings weren't checked here)."
+    if not lines:
+        if alerts_checked and not failed:
+            lines.append("No severe weather signals found.")
+        else:  # say only what was read
+            if alerts_checked:
+                lines.append("No watches or warnings are in effect.")
+            if NO_MODEL not in failed:
+                abroad = not alerts_checked and NO_WARNINGS not in failed and OLD_WARNINGS not in failed
+                lines.append("Models show no thunderstorms in the next 48 hours"
+                             + (" (official warnings weren't checked here)." if abroad else "."))
+    if failed:
+        lines.append(f"⚠️ Couldn't check: {', '.join(failed)}. Don't take this as an all-clear.")
+    return "\n".join(lines)
