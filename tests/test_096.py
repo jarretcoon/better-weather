@@ -337,3 +337,16 @@ def test_a_country_spelled_out_is_not_said_twice():
     assert label("Malta", "MT", "Malta") == "Malta" and label("Canada", "CA", "Canada") == "Canada"
     assert label("The Netherlands", "NL", "The Netherlands") == "The Netherlands"
     assert label("Valletta", "MT", "Malta") == "Valletta, Malta"
+
+
+def test_the_nightly_live_check_skips_a_source_that_turned_the_runner_away():
+    """Open-Meteo answered GitHub's shared address "429 Daily API request limit exceeded" (2026-12-06): not a bug."""
+    from test_live import _unreachable
+
+    limited = {"card": "**London** · forecast\n⚠️ No forecast source answered; try again in a minute",
+               "notes": ["Open-Meteo forecast unavailable (HTTP 429: Daily API request limit exceeded.)",
+                         "⚠️ No forecast source answered; try again in a minute"]}
+    assert _unreachable(limited)
+    assert _unreachable({"error": "network error: ConnectTimeout"})
+    assert not _unreachable({"days": [{}, {}, {}], "notes": ["Model forecast unavailable right now"]}), "real data"
+    assert not _unreachable({"error": "Which place in Iowa?"}) and not _unreachable("text")

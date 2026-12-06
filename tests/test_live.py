@@ -11,10 +11,17 @@ pytestmark = pytest.mark.live
 # GitHub's runners often can't reach a source at all (a TLS handshake that times out), which says nothing about the
 # plugin. Such a call is tried once more, then the test is skipped, so the nightly run stays red only for real changes.
 _UNREACHABLE = ("network error", "timed out", "Timeout", "unavailable right now", "Weather service unavailable")
+# A source that turns the runner away: Open-Meteo caps each shared GitHub address per day ("HTTP 429: Daily API
+# request limit exceeded"), and the plugin then answers, honestly, that no forecast source answered. Also not its fault.
+_LIMITED = ("HTTP 429", "limit exceeded", "No forecast source answered")
 
 
 def _unreachable(r):
-    return isinstance(r, dict) and "error" in r and any(s in str(r["error"]) for s in _UNREACHABLE)
+    if not isinstance(r, dict):
+        return False
+    if "error" in r:
+        return any(s in str(r["error"]) for s in (*_UNREACHABLE, *_LIMITED))
+    return any(s in " ".join(map(str, r.get("notes") or [])) for s in _LIMITED)
 
 
 def _call(name, **args):
@@ -51,7 +58,8 @@ def _failed(result):
 
 
 def _all_unreachable(result):
-    return bool(_failed(result)) and all(any(s in str(c.get("detail")) for s in _UNREACHABLE) for c in _failed(result))
+    return bool(_failed(result)) and all(
+        any(s in str(c.get("detail")) for s in (*_UNREACHABLE, *_LIMITED)) for c in _failed(result))
 
 
 def test_live_doctor():
