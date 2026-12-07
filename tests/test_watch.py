@@ -2,7 +2,7 @@ import argparse
 import os
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import httpx
 from better_weather.core import cache, clock, commands, http, places, settings, watch
@@ -523,72 +523,112 @@ def test_setup_for_a_new_place_starts_fresh(tmp_path):
 
 # --- a warning Hermes couldn't deliver (an internet or Telegram outage) is sent again -------------
 
+TIMED_OUT = "standalone send to telegram:1 timed out after 60s (the send may still be in flight)"
+
+
 def _installed(tmp_path):
     """The plugin's data folder inside a Hermes home, as on a real machine."""
     data = tmp_path / "plugin-data" / "better-weather"
     data.mkdir(parents=True)
     (tmp_path / "cron").mkdir()
     watch._save(data / watch.CONFIG_NAME, CONFIG)
+    http.set_transport_for_tests(_serve([_feature("a1", "Tornado Warning")]))
     return data
 
 
-def _hermes_says(tmp_path, error, script=watch.SCRIPT_NAME):
-    watch._save(tmp_path / "cron" / "jobs.json", {"jobs": [{"script": script, "last_delivery_error": error}]})
+def _hermes_says(tmp_path, error=None, *, nobody=True, status="ok", ago=0.0, script=watch.SCRIPT_NAME):
+    """Hermes's record of the run that just finished, as cron/jobs.json keeps it."""
+    watch._save(tmp_path / "cron" / "jobs.json", {"jobs": [{
+        "script": script, "last_status": status, "last_delivery_error": error,
+        "last_delivery_reached_none": bool(error and nobody) or None,
+        "last_run_at": (datetime.now(UTC) - timedelta(seconds=ago)).isoformat()}]})
+
+
+def _warned(message):
+    return message.startswith("🚨 TORNADO WARNING")
 
 
 def test_a_warning_that_never_arrived_is_sent_again_until_it_does(tmp_path):
     data = _installed(tmp_path)
-    http.set_transport_for_tests(_serve([_feature("a1", "Tornado Warning")]))
-    assert watch.run(data).startswith("🚨 TORNADO WARNING")
-    _hermes_says(tmp_path, "Telegram send failed: Timed out")
-    assert watch.run(data).startswith("🚨 TORNADO WARNING")
-    assert watch.run(data).startswith("🚨 TORNADO WARNING")   # that one failed too
-    _hermes_says(tmp_path, None)
+    assert _warned(watch.run(data))
+    for _ in range(2):
+        _hermes_says(tmp_path, TIMED_OUT)
+        assert _warned(watch.run(data))
+    _hermes_says(tmp_path)
     assert watch.run(data) == "" and watch.run(data) == ""
 
 
-def test_only_an_undelivered_warning_is_sent_again(tmp_path):
+def test_what_counts_as_arrived(tmp_path):
     data = _installed(tmp_path)
-    http.set_transport_for_tests(_serve([_feature("a1", "Tornado Warning")]))
-    assert watch.run(data)
-    for error, script in ((None, watch.SCRIPT_NAME),
-                          ("queued text for telegram:1 for redelivery once the live adapter reconnects",
-                           watch.SCRIPT_NAME),
-                          ("Telegram send failed: Timed out", "another-job.py")):
-        _hermes_says(tmp_path, error, script)
-        assert watch.run(data) == "", error
+    cases = {
+        "no error": {},
+        "reached someone": {"error": "delivery to discord:2 failed: 403", "nobody": False},
+        "queued by Hermes": {"error": "queued text for telegram:1 for redelivery once the live adapter reconnects"},
+        "another job's record": {"error": TIMED_OUT, "script": "another-job.py"},
+    }
+    for name, record in cases.items():
+        (data / watch.STATE_NAME).unlink(missing_ok=True)
+        assert _warned(watch.run(data)), name
+        _hermes_says(tmp_path, **record)
+        assert watch.run(data) == "", name
+    (data / watch.STATE_NAME).unlink()
+    assert _warned(watch.run(data))
     (tmp_path / "cron" / "jobs.json").write_text("not json", encoding="utf-8")
+    assert watch.run(data) == "", "unreadable"
+
+
+def test_what_counts_as_never_arrived_besides_a_failed_send(tmp_path):
+    data = _installed(tmp_path)
+    cases = {
+        "the run was cut off": {"status": "error"},
+        "no record of it: Hermes or the Mac died mid-send": {"ago": 3600},
+    }
+    for name, record in cases.items():
+        (data / watch.STATE_NAME).unlink(missing_ok=True)
+        assert _warned(watch.run(data)), name
+        _hermes_says(tmp_path, **record)
+        assert _warned(watch.run(data)), name
+
+
+def test_a_later_failed_send_of_something_else_brings_nothing_back(tmp_path):
+    data = _installed(tmp_path)
+    assert _warned(watch.run(data))
+    _hermes_says(tmp_path)
     assert watch.run(data) == ""
-    # a quiet run's failure (nothing was printed) brings nothing back
-    _hermes_says(tmp_path, "Telegram send failed: Timed out")
+    _hermes_says(tmp_path, TIMED_OUT)   # whatever failed now, no warning was printed
     assert watch.run(data) == ""
 
 
 def test_an_undelivered_warning_waits_out_an_nws_outage_and_is_dropped_once_over(tmp_path):
     data = _installed(tmp_path)
     warning = _serve([_feature("a1", "Tornado Warning")])
-    down = httpx.MockTransport(lambda r: httpx.Response(503))
-    http.set_transport_for_tests(warning)
-    assert watch.run(data)
-    _hermes_says(tmp_path, "Telegram send failed: Timed out")
-    http.set_transport_for_tests(down)
+    assert _warned(watch.run(data))
+    _hermes_says(tmp_path, TIMED_OUT)
+    http.set_transport_for_tests(httpx.MockTransport(lambda r: httpx.Response(503)))
     assert watch.run(data) == ""
-    _hermes_says(tmp_path, None)
+    _hermes_says(tmp_path)
     assert watch.run(data) == ""
     http.set_transport_for_tests(warning)
-    assert watch.run(data).startswith("🚨 TORNADO WARNING")
+    assert _warned(watch.run(data))
 
-    _hermes_says(tmp_path, "Telegram send failed: Timed out")
+    _hermes_says(tmp_path, TIMED_OUT)
     http.set_transport_for_tests(_serve([]))   # it ended before it ever got through
-    assert watch.run(data) == "" and watch.run(data) == "" and watch.run(data) == ""
-    assert "resend" not in watch._load(data / watch.STATE_NAME, {})
+    assert [watch.run(data) for _ in range(3)] == ["", "", ""]
+    state = watch._load(data / watch.STATE_NAME, {})
+    assert "resend" not in state and "owed" not in state
 
 
-def test_a_send_that_keeps_failing_is_given_up_on(tmp_path):
+def test_a_long_outage_slows_the_resends_but_never_gives_up(tmp_path):
     data = _installed(tmp_path)
-    http.set_transport_for_tests(_serve([_feature("a1", "Tornado Warning")]))
-    _hermes_says(tmp_path, "chat not found")
-    said = [watch.run(data) for _ in range(watch.RESEND_LIMIT + 4)]
-    assert sum(bool(m) for m in said) == watch.RESEND_LIMIT + 1
-    assert said[-1] == ""
-
+    said = []
+    for _ in range(watch.RESEND_FAST_TRIES + 4):
+        said.append(watch.run(data))
+        _hermes_says(tmp_path, TIMED_OUT)
+    assert [_warned(m) for m in said] == [True] * (watch.RESEND_FAST_TRIES + 1) + [False] * 3
+    state = watch._load(data / watch.STATE_NAME, {})
+    for entry in state["sent"].values():   # a quarter hour goes by
+        entry["at"] -= watch.RESEND_EVERY_S + 1
+    watch._save(data / watch.STATE_NAME, state)
+    assert _warned(watch.run(data))
+    _hermes_says(tmp_path)
+    assert watch.run(data) == "" and "owed" not in watch._load(data / watch.STATE_NAME, {})

@@ -15,6 +15,7 @@ the hour while it's dry now; 7 AM-10 PM only, at most every 3 hours).
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
@@ -46,7 +47,8 @@ RUN_BUDGET_S = 100              # a run gives up after this (the job runs every 
 # `finally`): the next run takes it over, so a kill costs one check, not several.
 LOCK_STALE_S = RUN_BUDGET_S + 30
 EXTRAS_MIN_S = 10               # the freeze/rain heads-ups only start with this much of the budget left
-RESEND_LIMIT = 15               # how often a warning Hermes couldn't deliver is printed again
+RESEND_FAST_TRIES = 5           # a warning that reached nobody goes out again at the next checks, this often,
+RESEND_EVERY_S = 15 * 60        # then every quarter hour for as long as it's in effect
 _VTEC = re.compile(r"/[OTEX]\.([A-Z]{3})\.([A-Z]{4})\.([A-Z]{2})\.([A-Z])\.(\d{4})\.")
 
 
@@ -249,29 +251,41 @@ def _failed(state: dict[str, Any]) -> str | None:
     return None
 
 
-def _last_send_failed(data_dir: Path) -> bool:
-    """Whether Hermes says it couldn't deliver what the run before printed. It keeps that on the job itself
-    (cron/jobs.json, `last_delivery_error`, cleared by the next run). An error saying the text was queued is
-    Hermes's to retry, not ours. Anything unreadable counts as delivered."""
+def _last_send_failed(data_dir: Path, printed_at: float) -> bool:
+    """Whether what the run at `printed_at` printed reached nobody, by Hermes's own record of the job
+    (cron/jobs.json, rewritten after every run). No record of that run (a crash or reboot mid-send), or a run cut
+    off, counts; so does a delivery error with `last_delivery_reached_none`. Not one that reached someone (a
+    second target failing), nor one Hermes queued to send itself. Anything unreadable counts as delivered."""
     jobs = _load(data_dir.parent.parent / "cron" / "jobs.json", None)
     try:
-        errors = [str(job.get("last_delivery_error") or "") for job in jobs["jobs"]
-                  if Path(str(job.get("script") or "")).name == SCRIPT_NAME]
-    except (AttributeError, KeyError, TypeError):
+        ran, job = max(((datetime.fromisoformat(j["last_run_at"]).timestamp(), j) for j in jobs["jobs"]
+                        if Path(str(j.get("script") or "")).name == SCRIPT_NAME and j.get("last_run_at")),
+                       key=lambda found: found[0])
+    except (AttributeError, KeyError, TypeError, ValueError):  # (ValueError: no such job, too)
         return False
-    return any(error and "queued" not in error.lower() for error in errors)
+    if ran < printed_at or job.get("last_status") == "error":
+        return True
+    error = str(job.get("last_delivery_error") or "")
+    return bool(error and job.get("last_delivery_reached_none") and "queued" not in error.lower())
 
 
-def _take_back(state: dict[str, Any], failed: bool) -> None:
-    """The run before printed these warnings (`unconfirmed`). If they never arrived, forget they were sent, so
-    this check (or the next one that reaches the NWS) sends the ones still in effect again."""
+def _take_back(state: dict[str, Any], data_dir: Path) -> None:
+    """The run before printed these warnings (`unconfirmed`). Any that reached nobody are `owed`: when due,
+    forget they were sent, so this check (or the next that reaches the NWS) sends those still in effect again."""
     unconfirmed = state.pop("unconfirmed", None) or {}
-    if not failed:
-        return
+    owed = state.pop("owed", None) or {}
+    if unconfirmed and _last_send_failed(data_dir, float(state.get("printed_at") or 0)):
+        owed.update({key: int(tries) + 1 for key, tries in unconfirmed.items()})
     sent = state.get("sent") or {}
-    for key, tries in unconfirmed.items():
-        if int(tries) < RESEND_LIMIT and sent.pop(key, None) is not None:
-            state.setdefault("resend", {})[key] = int(tries) + 1
+    for key, tries in list(owed.items()):
+        entry = sent.get(key)
+        if entry is None:   # over
+            del owed[key]
+        elif tries <= RESEND_FAST_TRIES or time.time() - float(entry.get("at") or 0) >= RESEND_EVERY_S:
+            del owed[key], sent[key]
+            state.setdefault("resend", {})[key] = tries
+    if owed:
+        state["owed"] = owed
 
 
 def _zone(config: dict[str, Any], lat: float, lon: float) -> tzinfo | None:
@@ -551,11 +565,14 @@ def _run(data_dir: Path) -> str:
         return message
     if config.get("paused"):
         return ""
-    _take_back(state, _last_send_failed(data_dir))
+    with contextlib.suppress(Exception):  # the resend bookkeeping must never cost a check
+        _take_back(state, data_dir)
     try:
         deadline = started + RUN_BUDGET_S
         message, state = _within(deadline - time.monotonic(), check, config, state, deadline=deadline - 5)
         state["crashes"] = 0
+        if state.get("unconfirmed"):
+            state["printed_at"] = time.time()
     except _OutOfTime:   # the NWS (and its copy) too slow to answer: a failed check, said like any other
         logger.info("better-weather: alert check ran out of time")
         message = _failed(state) or ""
