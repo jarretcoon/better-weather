@@ -568,17 +568,53 @@ def test_a_warning_that_reached_nobody_is_sent_until_it_arrives(tmp_path):
     assert watch.run(data) == "" and watch.run(data) == ""
 
 
-def test_a_warning_that_may_have_arrived_is_repeated_only_a_few_times(tmp_path):
+def _half_an_hour_later(data):
+    state = watch._load(data / watch.STATE_NAME, {})
+    for entry in state["sent"].values():
+        entry["after"] = entry.get("after", 0) - watch.UNSURE_WAIT_S
+    watch._save(data / watch.STATE_NAME, state)
+
+
+def test_a_warning_that_may_have_arrived_is_repeated_soon_then_every_half_hour(tmp_path):
     data = _installed(tmp_path)
-    again = watch.UNSURE_TRIES
-    assert _runs(tmp_path, data, again + 4, TIMED_OUT) == [True] * (again + 1) + [False] * 3
+    quick = watch.UNSURE_QUICK
+    assert _runs(tmp_path, data, quick + 4, TIMED_OUT) == [True] * (quick + 1) + [False] * 3
+    for _ in range(watch.UNSURE_MAX - quick):
+        _half_an_hour_later(data)
+        assert _runs(tmp_path, data, 3, TIMED_OUT) == [True, False, False]
+    _half_an_hour_later(data)   # enough: it has been tried for hours
+    assert _runs(tmp_path, data, 3, TIMED_OUT) == [False] * 3
 
 
 def test_doubt_is_counted_apart_from_sends_that_reached_nobody(tmp_path):
     data = _installed(tmp_path)
-    assert all(_runs(tmp_path, data, 6, UNREACHABLE))
+    assert all(_runs(tmp_path, data, 12, UNREACHABLE))
     _hermes_says(tmp_path, **TIMED_OUT)
-    assert _runs(tmp_path, data, watch.UNSURE_TRIES + 2, TIMED_OUT) == [True] * watch.UNSURE_TRIES + [False] * 2
+    quick = watch.UNSURE_QUICK
+    assert _runs(tmp_path, data, quick + 2, TIMED_OUT) == [True] * quick + [False] * 2
+
+
+def test_a_send_that_reaches_nobody_is_repeated_at_once_even_after_doubts(tmp_path):
+    data = _installed(tmp_path)
+    _runs(tmp_path, data, watch.UNSURE_QUICK + 2, TIMED_OUT)
+    _half_an_hour_later(data)
+    assert _warned(watch.run(data))              # the first of the spaced ones
+    _hermes_says(tmp_path, **UNREACHABLE)        # this time nothing left the Mac
+    assert _warned(watch.run(data))
+
+
+def test_no_ended_or_extended_for_a_warning_still_waiting_to_get_through(tmp_path):
+    data = _installed(tmp_path)
+    _runs(tmp_path, data, watch.UNSURE_QUICK + 2, TIMED_OUT)   # now waiting half an hour
+    http.set_transport_for_tests(_serve([_feature("a2", "Tornado Warning", vtec_action="EXT", msg="Update",
+                                                  refs=["a1"], ends="2026-11-15T21:00:00-06:00")]))
+    assert watch.run(data) == "", "no 'extended' for it"
+    _half_an_hour_later(data)
+    message = watch.run(data)
+    assert _warned(message) and "until 9 PM" in message, "the warning itself, with its new time"
+    _hermes_says(tmp_path, **TIMED_OUT)
+    http.set_transport_for_tests(_serve([]))
+    assert [watch.run(data) for _ in range(3)] == ["", "", ""], "no 'ended' for it"
 
 
 def test_what_counts_as_arrived(tmp_path):
@@ -634,4 +670,4 @@ def test_an_undelivered_warning_waits_out_an_nws_outage_and_is_dropped_once_over
     _hermes_says(tmp_path, **UNREACHABLE)
     http.set_transport_for_tests(_serve([]))   # it ended before it ever got through: no "ended" for it either
     assert [watch.run(data) for _ in range(3)] == ["", "", ""]
-    assert "resend" not in watch._load(data / watch.STATE_NAME, {})
+    assert watch._load(data / watch.STATE_NAME, {})["sent"] == {}

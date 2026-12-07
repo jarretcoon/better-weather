@@ -47,7 +47,8 @@ RUN_BUDGET_S = 100              # a run gives up after this (the job runs every 
 # `finally`): the next run takes it over, so a kill costs one check, not several.
 LOCK_STALE_S = RUN_BUDGET_S + 30
 EXTRAS_MIN_S = 10               # the freeze/rain heads-ups only start with this much of the budget left
-UNSURE_TRIES = 3                # a warning that may or may not have arrived is printed again at most this often
+# a warning that may or may not have arrived is repeated at the next checks, then every half hour, so many times
+UNSURE_QUICK, UNSURE_MAX, UNSURE_WAIT_S = 3, 8, 30 * 60
 _VTEC = re.compile(r"/[OTEX]\.([A-Z]{3})\.([A-Z]{4})\.([A-Z]{2})\.([A-Z])\.(\d{4})\.")
 
 
@@ -271,9 +272,9 @@ def _last_send(data_dir: Path, printed_at: float) -> str | None:
 
 
 def _take_back(state: dict[str, Any], data_dir: Path) -> None:
-    """The run before printed these warnings (`unconfirmed`, with how often each was repeated on doubt). If they
-    didn't arrive, forget they were sent, so this check (or the next that reaches the NWS) sends those still in
-    effect again: one that reached nobody for as long as it takes, a doubtful one UNSURE_TRIES times."""
+    """The run before printed these warnings (`unconfirmed`, with how often each was repeated on doubt). One that
+    didn't arrive is marked `owed`, and the check sends it again once it's due, if it's still in effect: one that
+    reached nobody at every check for as long as it takes, a doubtful one UNSURE_MAX times, spacing out."""
     unconfirmed = state.pop("unconfirmed", None) or {}
     outcome = _last_send(data_dir, float(state.get("printed_at") or 0)) if unconfirmed else None
     if outcome is None:
@@ -281,8 +282,10 @@ def _take_back(state: dict[str, Any], data_dir: Path) -> None:
     sent = state.get("sent") or {}
     for key, doubts in unconfirmed.items():
         doubts = int(doubts) + (outcome == "unsure")
-        if doubts <= UNSURE_TRIES and sent.pop(key, None) is not None:
-            state.setdefault("resend", {})[key] = doubts
+        if key not in sent or doubts > UNSURE_MAX:
+            continue
+        wait = UNSURE_WAIT_S if outcome == "unsure" and doubts > UNSURE_QUICK else 0
+        sent[key].update(owed=doubts, after=time.time() + wait)
 
 
 def _zone(config: dict[str, Any], lat: float, lon: float) -> tzinfo | None:
@@ -373,13 +376,15 @@ def check(config: dict[str, Any], state: dict[str, Any], *,
         current.pop(key, None)
 
     for key, alert in current.items():
-        previous = sent.get(key)
+        previous, doubts = sent.get(key), 0
+        if previous is not None and "owed" in previous and time.time() >= float(previous.get("after") or 0):
+            previous, doubts = None, previous["owed"]   # it never arrived, and it's due again
         if previous is None:
             source = "\n(From Iowa State's copy of NWS warnings: the NWS didn't answer.)" if via_copy else ""
             messages.append(_format_new(alert, place, fmt_time, now) + source)
             sent[key] = {"event": alert["event"], "ends": alert.get("ends"), "id": alert["id"],
                          "at": time.time(), "missed": 0}
-            state.setdefault("unconfirmed", {})[key] = (state.get("resend") or {}).get(key, 0)
+            state.setdefault("unconfirmed", {})[key] = doubts
             continue
         previous["missed"] = 0
         previous.pop("gone_at", None)
@@ -387,7 +392,7 @@ def check(config: dict[str, Any], state: dict[str, Any], *,
         new_end = alert.get("ends")
         if new_end and new_end != previous.get("ends"):
             old_dt, new_dt = units.parse_time(previous.get("ends")), units.parse_time(new_end)
-            if old_dt and new_dt and new_dt - old_dt >= timedelta(minutes=10):
+            if old_dt and new_dt and new_dt - old_dt >= timedelta(minutes=10) and "owed" not in previous:
                 messages.append(f"⏱ {alert['event']} for {place} extended until {fmt_time(new_end)}.")
             previous["ends"] = new_end
 
@@ -406,15 +411,14 @@ def check(config: dict[str, Any], state: dict[str, Any], *,
             reason = ENDED
         upgrade = _upgraded_to(key, entry, current, sent) if reason in (ENDED, _OVER["UPG"]) else None
         del sent[key]
-        if not _push_ended(str(entry.get("event") or "")):
-            continue
+        if "owed" in entry or not _push_ended(str(entry.get("event") or "")):
+            continue   # no "ended" for a warning that is still waiting to get through
         if upgrade:   # not an all-clear: the stronger alert is in effect (and was pushed as new)
             messages.append(f"⬆️ {entry['event']} for {place} was upgraded to {upgrade}.")
         else:
             messages.append(f"✅ {entry['event']} for {place} {reason}.")
 
     state["sent"] = sent
-    state.pop("resend", None)  # every alert still on had its turn above; the rest are over
     try:  # the optional extras must never cost a warning, nor the time a run has for it
         if deadline is None:
             messages.extend(_extras(config, state, lat, lon, now))
