@@ -628,10 +628,12 @@ def test_a_warning_about_to_end_does_not_wait(tmp_path):
 
 def test_given_up_on_stays_quiet_even_when_it_ends(tmp_path):
     data = _installed(tmp_path)
-    for _ in range(watch.UNSURE_MAX + 3):
-        watch.run(data)
+    warned = 0
+    for _ in range(3 * watch.UNSURE_MAX):
+        warned += _warned(watch.run(data))
         _hermes_says(tmp_path, **TIMED_OUT)
         _ten_minutes_later(data)
+    assert warned == watch.UNSURE_MAX + 1, "the warning and its nine repeats, then no more"
     assert watch.run(data) == ""
     http.set_transport_for_tests(_serve([]))
     assert [watch.run(data) for _ in range(3)] == ["", "", ""], "no all-clear for what may never have arrived"
