@@ -46,6 +46,7 @@ RUN_BUDGET_S = 100              # a run gives up after this (the job runs every 
 # `finally`): the next run takes it over, so a kill costs one check, not several.
 LOCK_STALE_S = RUN_BUDGET_S + 30
 EXTRAS_MIN_S = 10               # the freeze/rain heads-ups only start with this much of the budget left
+RESEND_LIMIT = 15               # how often a warning Hermes couldn't deliver is printed again
 _VTEC = re.compile(r"/[OTEX]\.([A-Z]{3})\.([A-Z]{4})\.([A-Z]{2})\.([A-Z])\.(\d{4})\.")
 
 
@@ -248,6 +249,31 @@ def _failed(state: dict[str, Any]) -> str | None:
     return None
 
 
+def _last_send_failed(data_dir: Path) -> bool:
+    """Whether Hermes says it couldn't deliver what the run before printed. It keeps that on the job itself
+    (cron/jobs.json, `last_delivery_error`, cleared by the next run). An error saying the text was queued is
+    Hermes's to retry, not ours. Anything unreadable counts as delivered."""
+    jobs = _load(data_dir.parent.parent / "cron" / "jobs.json", None)
+    try:
+        errors = [str(job.get("last_delivery_error") or "") for job in jobs["jobs"]
+                  if Path(str(job.get("script") or "")).name == SCRIPT_NAME]
+    except (AttributeError, KeyError, TypeError):
+        return False
+    return any(error and "queued" not in error.lower() for error in errors)
+
+
+def _take_back(state: dict[str, Any], failed: bool) -> None:
+    """The run before printed these warnings (`unconfirmed`). If they never arrived, forget they were sent, so
+    this check (or the next one that reaches the NWS) sends the ones still in effect again."""
+    unconfirmed = state.pop("unconfirmed", None) or {}
+    if not failed:
+        return
+    sent = state.get("sent") or {}
+    for key, tries in unconfirmed.items():
+        if int(tries) < RESEND_LIMIT and sent.pop(key, None) is not None:
+            state.setdefault("resend", {})[key] = int(tries) + 1
+
+
 def _zone(config: dict[str, Any], lat: float, lon: float) -> tzinfo | None:
     """The place's own zone: the saved one, else looked up (the NWS's grid, then Open-Meteo; both kept for weeks).
     Never UTC by default: that shifted the rain hours and the 3 PM freeze check. None only when nothing answers."""
@@ -342,6 +368,7 @@ def check(config: dict[str, Any], state: dict[str, Any], *,
             messages.append(_format_new(alert, place, fmt_time, now) + source)
             sent[key] = {"event": alert["event"], "ends": alert.get("ends"), "id": alert["id"],
                          "at": time.time(), "missed": 0}
+            state.setdefault("unconfirmed", {})[key] = (state.get("resend") or {}).get(key, 0)
             continue
         previous["missed"] = 0
         previous.pop("gone_at", None)
@@ -376,6 +403,7 @@ def check(config: dict[str, Any], state: dict[str, Any], *,
             messages.append(f"✅ {entry['event']} for {place} {reason}.")
 
     state["sent"] = sent
+    state.pop("resend", None)  # every alert still on had its turn above; the rest are over
     try:  # the optional extras must never cost a warning, nor the time a run has for it
         if deadline is None:
             messages.extend(_extras(config, state, lat, lon, now))
@@ -523,6 +551,7 @@ def _run(data_dir: Path) -> str:
         return message
     if config.get("paused"):
         return ""
+    _take_back(state, _last_send_failed(data_dir))
     try:
         deadline = started + RUN_BUDGET_S
         message, state = _within(deadline - time.monotonic(), check, config, state, deadline=deadline - 5)
