@@ -15,6 +15,7 @@ the hour while it's dry now; 7 AM-10 PM only, at most every 3 hours).
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
@@ -46,6 +47,8 @@ RUN_BUDGET_S = 100              # a run gives up after this (the job runs every 
 # `finally`): the next run takes it over, so a kill costs one check, not several.
 LOCK_STALE_S = RUN_BUDGET_S + 30
 EXTRAS_MIN_S = 10               # the freeze/rain heads-ups only start with this much of the budget left
+# a warning that may or may not have arrived is repeated at the next checks, then every ten minutes, so many times
+UNSURE_QUICK, UNSURE_MAX, UNSURE_WAIT_S = 3, 9, 10 * 60
 _VTEC = re.compile(r"/[OTEX]\.([A-Z]{3})\.([A-Z]{4})\.([A-Z]{2})\.([A-Z])\.(\d{4})\.")
 
 
@@ -248,6 +251,51 @@ def _failed(state: dict[str, Any]) -> str | None:
     return None
 
 
+def _last_send(data_dir: Path, printed_at: float) -> str | None:
+    """What became of what the run at `printed_at` printed, by Hermes's own record of the job (cron/jobs.json,
+    rewritten after every run). "lost": it reached nobody. "unsure": it may have arrived (a timeout, one of
+    several targets, a run cut off, or no record of it after a crash or reboot mid-send). None: delivered, queued
+    for Hermes to send itself, or nothing readable."""
+    jobs = _load(data_dir.parent.parent / "cron" / "jobs.json", None)
+    try:
+        ran, job = max(((datetime.fromisoformat(j["last_run_at"]).timestamp(), j) for j in jobs["jobs"]
+                        if Path(str(j.get("script") or "")).name == SCRIPT_NAME and j.get("last_run_at")),
+                       key=lambda found: found[0])
+    except (AttributeError, KeyError, TypeError, ValueError):  # (ValueError: no such job, too)
+        return None
+    if ran < printed_at or job.get("last_status") == "error":
+        return "unsure"
+    error = str(job.get("last_delivery_error") or "")
+    if not error or "queued" in error.lower() or "delivered without" in error:  # (without the topic, but sent)
+        return None
+    return "lost" if job.get("last_delivery_reached_none") else "unsure"
+
+
+def _take_back(state: dict[str, Any], data_dir: Path) -> None:
+    """The run before printed these warnings (`unconfirmed`, with how often each was repeated on doubt). One that
+    didn't arrive is marked `owed`, and the check sends it again once it's due, if it's still in effect: one that
+    reached nobody at every check for as long as it takes, a doubtful one UNSURE_MAX times, spacing out but never
+    waiting past its own end. While owed, nothing else is said about it (no "extended", no "ended")."""
+    unconfirmed = state.pop("unconfirmed", None) or {}
+    outcome = _last_send(data_dir, float(state.get("printed_at") or 0)) if unconfirmed else None
+    if outcome is None:
+        return
+    sent = state.get("sent") or {}
+    for key, doubts in unconfirmed.items():
+        if key not in sent:
+            continue
+        doubts = int(doubts) + (outcome == "unsure")
+        due = time.time()
+        if outcome == "unsure" and doubts > UNSURE_MAX:
+            due = 1e12   # given up: never again
+        elif outcome == "unsure" and doubts > UNSURE_QUICK:
+            ends = units.parse_time(sent[key].get("ends"))
+            due += UNSURE_WAIT_S
+            if ends is not None:   # one more try while it can still matter
+                due = min(due, ends.timestamp() - 5 * 60)
+        sent[key].update(owed=doubts, after=due)
+
+
 def _zone(config: dict[str, Any], lat: float, lon: float) -> tzinfo | None:
     """The place's own zone: the saved one, else looked up (the NWS's grid, then Open-Meteo; both kept for weeks).
     Never UTC by default: that shifted the rain hours and the 3 PM freeze check. None only when nothing answers."""
@@ -336,12 +384,15 @@ def check(config: dict[str, Any], state: dict[str, Any], *,
         current.pop(key, None)
 
     for key, alert in current.items():
-        previous = sent.get(key)
+        previous, doubts = sent.get(key), 0
+        if previous is not None and "owed" in previous and time.time() >= float(previous.get("after") or 0):
+            previous, doubts = None, previous["owed"]   # it never arrived, and it's due again
         if previous is None:
             source = "\n(From Iowa State's copy of NWS warnings: the NWS didn't answer.)" if via_copy else ""
             messages.append(_format_new(alert, place, fmt_time, now) + source)
             sent[key] = {"event": alert["event"], "ends": alert.get("ends"), "id": alert["id"],
                          "at": time.time(), "missed": 0}
+            state.setdefault("unconfirmed", {})[key] = doubts
             continue
         previous["missed"] = 0
         previous.pop("gone_at", None)
@@ -349,7 +400,7 @@ def check(config: dict[str, Any], state: dict[str, Any], *,
         new_end = alert.get("ends")
         if new_end and new_end != previous.get("ends"):
             old_dt, new_dt = units.parse_time(previous.get("ends")), units.parse_time(new_end)
-            if old_dt and new_dt and new_dt - old_dt >= timedelta(minutes=10):
+            if old_dt and new_dt and new_dt - old_dt >= timedelta(minutes=10) and "owed" not in previous:
                 messages.append(f"⏱ {alert['event']} for {place} extended until {fmt_time(new_end)}.")
             previous["ends"] = new_end
 
@@ -368,8 +419,8 @@ def check(config: dict[str, Any], state: dict[str, Any], *,
             reason = ENDED
         upgrade = _upgraded_to(key, entry, current, sent) if reason in (ENDED, _OVER["UPG"]) else None
         del sent[key]
-        if not _push_ended(str(entry.get("event") or "")):
-            continue
+        if "owed" in entry or not _push_ended(str(entry.get("event") or "")):
+            continue   # no "ended" for a warning that is still waiting to get through
         if upgrade:   # not an all-clear: the stronger alert is in effect (and was pushed as new)
             messages.append(f"⬆️ {entry['event']} for {place} was upgraded to {upgrade}.")
         else:
@@ -523,10 +574,14 @@ def _run(data_dir: Path) -> str:
         return message
     if config.get("paused"):
         return ""
+    with contextlib.suppress(Exception):  # the resend bookkeeping must never cost a check
+        _take_back(state, data_dir)
     try:
         deadline = started + RUN_BUDGET_S
         message, state = _within(deadline - time.monotonic(), check, config, state, deadline=deadline - 5)
         state["crashes"] = 0
+        if state.get("unconfirmed"):
+            state["printed_at"] = time.time()
     except _OutOfTime:   # the NWS (and its copy) too slow to answer: a failed check, said like any other
         logger.info("better-weather: alert check ran out of time")
         message = _failed(state) or ""
