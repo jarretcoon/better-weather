@@ -47,8 +47,8 @@ RUN_BUDGET_S = 100              # a run gives up after this (the job runs every 
 # `finally`): the next run takes it over, so a kill costs one check, not several.
 LOCK_STALE_S = RUN_BUDGET_S + 30
 EXTRAS_MIN_S = 10               # the freeze/rain heads-ups only start with this much of the budget left
-# a warning that may or may not have arrived is repeated at the next checks, then every half hour, so many times
-UNSURE_QUICK, UNSURE_MAX, UNSURE_WAIT_S = 3, 8, 30 * 60
+# a warning that may or may not have arrived is repeated at the next checks, then every ten minutes, so many times
+UNSURE_QUICK, UNSURE_MAX, UNSURE_WAIT_S = 3, 9, 10 * 60
 _VTEC = re.compile(r"/[OTEX]\.([A-Z]{3})\.([A-Z]{4})\.([A-Z]{2})\.([A-Z])\.(\d{4})\.")
 
 
@@ -274,18 +274,26 @@ def _last_send(data_dir: Path, printed_at: float) -> str | None:
 def _take_back(state: dict[str, Any], data_dir: Path) -> None:
     """The run before printed these warnings (`unconfirmed`, with how often each was repeated on doubt). One that
     didn't arrive is marked `owed`, and the check sends it again once it's due, if it's still in effect: one that
-    reached nobody at every check for as long as it takes, a doubtful one UNSURE_MAX times, spacing out."""
+    reached nobody at every check for as long as it takes, a doubtful one UNSURE_MAX times, spacing out but never
+    waiting past its own end. While owed, nothing else is said about it (no "extended", no "ended")."""
     unconfirmed = state.pop("unconfirmed", None) or {}
     outcome = _last_send(data_dir, float(state.get("printed_at") or 0)) if unconfirmed else None
     if outcome is None:
         return
     sent = state.get("sent") or {}
     for key, doubts in unconfirmed.items():
-        doubts = int(doubts) + (outcome == "unsure")
-        if key not in sent or doubts > UNSURE_MAX:
+        if key not in sent:
             continue
-        wait = UNSURE_WAIT_S if outcome == "unsure" and doubts > UNSURE_QUICK else 0
-        sent[key].update(owed=doubts, after=time.time() + wait)
+        doubts = int(doubts) + (outcome == "unsure")
+        due = time.time()
+        if outcome == "unsure" and doubts > UNSURE_MAX:
+            due = 1e12   # given up: never again
+        elif outcome == "unsure" and doubts > UNSURE_QUICK:
+            ends = units.parse_time(sent[key].get("ends"))
+            due += UNSURE_WAIT_S
+            if ends is not None:   # one more try while it can still matter
+                due = min(due, ends.timestamp() - 5 * 60)
+        sent[key].update(owed=doubts, after=due)
 
 
 def _zone(config: dict[str, Any], lat: float, lon: float) -> tzinfo | None:

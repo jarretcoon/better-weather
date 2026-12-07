@@ -530,13 +530,17 @@ TIMED_OUT = {"error": "standalone send to telegram:1 timed out after 60s (the se
              "nobody": False}
 
 
-def _installed(tmp_path):
+def _in(**ahead):
+    return (datetime.now(UTC) + timedelta(**ahead)).isoformat(timespec="seconds")
+
+
+def _installed(tmp_path, ends=None):
     """The plugin's data folder inside a Hermes home, as on a real machine."""
     data = tmp_path / "plugin-data" / "better-weather"
     data.mkdir(parents=True)
     (tmp_path / "cron").mkdir()
     watch._save(data / watch.CONFIG_NAME, CONFIG)
-    http.set_transport_for_tests(_serve([_feature("a1", "Tornado Warning")]))
+    http.set_transport_for_tests(_serve([_feature("a1", "Tornado Warning", ends=ends or _in(hours=6))]))
     return data
 
 
@@ -568,21 +572,21 @@ def test_a_warning_that_reached_nobody_is_sent_until_it_arrives(tmp_path):
     assert watch.run(data) == "" and watch.run(data) == ""
 
 
-def _half_an_hour_later(data):
+def _ten_minutes_later(data):
     state = watch._load(data / watch.STATE_NAME, {})
     for entry in state["sent"].values():
         entry["after"] = entry.get("after", 0) - watch.UNSURE_WAIT_S
     watch._save(data / watch.STATE_NAME, state)
 
 
-def test_a_warning_that_may_have_arrived_is_repeated_soon_then_every_half_hour(tmp_path):
+def test_a_warning_that_may_have_arrived_is_repeated_soon_then_every_ten_minutes(tmp_path):
     data = _installed(tmp_path)
     quick = watch.UNSURE_QUICK
     assert _runs(tmp_path, data, quick + 4, TIMED_OUT) == [True] * (quick + 1) + [False] * 3
     for _ in range(watch.UNSURE_MAX - quick):
-        _half_an_hour_later(data)
+        _ten_minutes_later(data)
         assert _runs(tmp_path, data, 3, TIMED_OUT) == [True, False, False]
-    _half_an_hour_later(data)   # enough: it has been tried for hours
+    _ten_minutes_later(data)   # enough: it has been tried for hours
     assert _runs(tmp_path, data, 3, TIMED_OUT) == [False] * 3
 
 
@@ -597,7 +601,7 @@ def test_doubt_is_counted_apart_from_sends_that_reached_nobody(tmp_path):
 def test_a_send_that_reaches_nobody_is_repeated_at_once_even_after_doubts(tmp_path):
     data = _installed(tmp_path)
     _runs(tmp_path, data, watch.UNSURE_QUICK + 2, TIMED_OUT)
-    _half_an_hour_later(data)
+    _ten_minutes_later(data)
     assert _warned(watch.run(data))              # the first of the spaced ones
     _hermes_says(tmp_path, **UNREACHABLE)        # this time nothing left the Mac
     assert _warned(watch.run(data))
@@ -605,16 +609,32 @@ def test_a_send_that_reaches_nobody_is_repeated_at_once_even_after_doubts(tmp_pa
 
 def test_no_ended_or_extended_for_a_warning_still_waiting_to_get_through(tmp_path):
     data = _installed(tmp_path)
-    _runs(tmp_path, data, watch.UNSURE_QUICK + 2, TIMED_OUT)   # now waiting half an hour
+    _runs(tmp_path, data, watch.UNSURE_QUICK + 2, TIMED_OUT)   # now waiting ten minutes
     http.set_transport_for_tests(_serve([_feature("a2", "Tornado Warning", vtec_action="EXT", msg="Update",
-                                                  refs=["a1"], ends="2026-11-15T21:00:00-06:00")]))
+                                                  refs=["a1"], ends=_in(hours=9))]))
     assert watch.run(data) == "", "no 'extended' for it"
-    _half_an_hour_later(data)
+    _ten_minutes_later(data)
     message = watch.run(data)
-    assert _warned(message) and "until 9 PM" in message, "the warning itself, with its new time"
+    assert _warned(message) and "extended" not in message, "the warning itself, with its new time"
     _hermes_says(tmp_path, **TIMED_OUT)
     http.set_transport_for_tests(_serve([]))
     assert [watch.run(data) for _ in range(3)] == ["", "", ""], "no 'ended' for it"
+
+
+def test_a_warning_about_to_end_does_not_wait(tmp_path):
+    data = _installed(tmp_path, ends=_in(minutes=4))
+    assert _runs(tmp_path, data, watch.UNSURE_QUICK + 3, TIMED_OUT) == [True] * (watch.UNSURE_QUICK + 3)
+
+
+def test_given_up_on_stays_quiet_even_when_it_ends(tmp_path):
+    data = _installed(tmp_path)
+    for _ in range(watch.UNSURE_MAX + 3):
+        watch.run(data)
+        _hermes_says(tmp_path, **TIMED_OUT)
+        _ten_minutes_later(data)
+    assert watch.run(data) == ""
+    http.set_transport_for_tests(_serve([]))
+    assert [watch.run(data) for _ in range(3)] == ["", "", ""], "no all-clear for what may never have arrived"
 
 
 def test_what_counts_as_arrived(tmp_path):
