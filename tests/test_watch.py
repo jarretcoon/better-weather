@@ -523,7 +523,11 @@ def test_setup_for_a_new_place_starts_fresh(tmp_path):
 
 # --- a warning Hermes couldn't deliver (an internet or Telegram outage) is sent again -------------
 
-TIMED_OUT = "standalone send to telegram:1 timed out after 60s (the send may still be in flight)"
+# the two ways Hermes records a failed send: the request never left, or it left and no answer came back (which
+# Hermes counts as having reached the target)
+UNREACHABLE = {"error": "Telegram send failed: connect timeout", "nobody": True}
+TIMED_OUT = {"error": "standalone send to telegram:1 timed out after 60s (the send may still be in flight)",
+             "nobody": False}
 
 
 def _installed(tmp_path):
@@ -536,11 +540,11 @@ def _installed(tmp_path):
     return data
 
 
-def _hermes_says(tmp_path, error=None, *, nobody=True, status="ok", ago=0.0, script=watch.SCRIPT_NAME):
+def _hermes_says(tmp_path, error=None, *, nobody=False, status="ok", ago=0.0, script=watch.SCRIPT_NAME):
     """Hermes's record of the run that just finished, as cron/jobs.json keeps it."""
     watch._save(tmp_path / "cron" / "jobs.json", {"jobs": [{
         "script": script, "last_status": status, "last_delivery_error": error,
-        "last_delivery_reached_none": bool(error and nobody) or None,
+        "last_delivery_reached_none": nobody or None,
         "last_run_at": (datetime.now(UTC) - timedelta(seconds=ago)).isoformat()}]})
 
 
@@ -548,23 +552,43 @@ def _warned(message):
     return message.startswith("🚨 TORNADO WARNING")
 
 
-def test_a_warning_that_never_arrived_is_sent_again_until_it_does(tmp_path):
+def _runs(tmp_path, data, count, record):
+    """Run the job `count` times, Hermes recording `record` after each; which of them warned."""
+    warned = []
+    for _ in range(count):
+        warned.append(_warned(watch.run(data)))
+        _hermes_says(tmp_path, **record)
+    return warned
+
+
+def test_a_warning_that_reached_nobody_is_sent_until_it_arrives(tmp_path):
     data = _installed(tmp_path)
-    assert _warned(watch.run(data))
-    for _ in range(2):
-        _hermes_says(tmp_path, TIMED_OUT)
-        assert _warned(watch.run(data))
+    assert all(_runs(tmp_path, data, 25, UNREACHABLE))   # an hour-long outage: never given up on
     _hermes_says(tmp_path)
     assert watch.run(data) == "" and watch.run(data) == ""
+
+
+def test_a_warning_that_may_have_arrived_is_repeated_only_a_few_times(tmp_path):
+    data = _installed(tmp_path)
+    again = watch.UNSURE_TRIES
+    assert _runs(tmp_path, data, again + 4, TIMED_OUT) == [True] * (again + 1) + [False] * 3
+
+
+def test_doubt_is_counted_apart_from_sends_that_reached_nobody(tmp_path):
+    data = _installed(tmp_path)
+    assert all(_runs(tmp_path, data, 6, UNREACHABLE))
+    _hermes_says(tmp_path, **TIMED_OUT)
+    assert _runs(tmp_path, data, watch.UNSURE_TRIES + 2, TIMED_OUT) == [True] * watch.UNSURE_TRIES + [False] * 2
 
 
 def test_what_counts_as_arrived(tmp_path):
     data = _installed(tmp_path)
     cases = {
         "no error": {},
-        "reached someone": {"error": "delivery to discord:2 failed: 403", "nobody": False},
-        "queued by Hermes": {"error": "queued text for telegram:1 for redelivery once the live adapter reconnects"},
-        "another job's record": {"error": TIMED_OUT, "script": "another-job.py"},
+        "queued by Hermes": {"error": "queued text for telegram:1 for redelivery once the live adapter reconnects",
+                             "nobody": True},
+        "sent without the missing topic": {"error": "thread_id 7 was not found; delivered without thread_id"},
+        "another job's record": {**UNREACHABLE, "script": "another-job.py"},
     }
     for name, record in cases.items():
         (data / watch.STATE_NAME).unlink(missing_ok=True)
@@ -577,13 +601,9 @@ def test_what_counts_as_arrived(tmp_path):
     assert watch.run(data) == "", "unreadable"
 
 
-def test_what_counts_as_never_arrived_besides_a_failed_send(tmp_path):
+def test_a_run_cut_off_or_never_recorded_is_repeated(tmp_path):
     data = _installed(tmp_path)
-    cases = {
-        "the run was cut off": {"status": "error"},
-        "no record of it: Hermes or the Mac died mid-send": {"ago": 3600},
-    }
-    for name, record in cases.items():
+    for name, record in {"cut off": {"status": "error"}, "Hermes or the Mac died mid-send": {"ago": 3600}}.items():
         (data / watch.STATE_NAME).unlink(missing_ok=True)
         assert _warned(watch.run(data)), name
         _hermes_says(tmp_path, **record)
@@ -595,7 +615,7 @@ def test_a_later_failed_send_of_something_else_brings_nothing_back(tmp_path):
     assert _warned(watch.run(data))
     _hermes_says(tmp_path)
     assert watch.run(data) == ""
-    _hermes_says(tmp_path, TIMED_OUT)   # whatever failed now, no warning was printed
+    _hermes_says(tmp_path, **UNREACHABLE)   # whatever failed now, no warning was printed
     assert watch.run(data) == ""
 
 
@@ -603,7 +623,7 @@ def test_an_undelivered_warning_waits_out_an_nws_outage_and_is_dropped_once_over
     data = _installed(tmp_path)
     warning = _serve([_feature("a1", "Tornado Warning")])
     assert _warned(watch.run(data))
-    _hermes_says(tmp_path, TIMED_OUT)
+    _hermes_says(tmp_path, **UNREACHABLE)
     http.set_transport_for_tests(httpx.MockTransport(lambda r: httpx.Response(503)))
     assert watch.run(data) == ""
     _hermes_says(tmp_path)
@@ -611,24 +631,7 @@ def test_an_undelivered_warning_waits_out_an_nws_outage_and_is_dropped_once_over
     http.set_transport_for_tests(warning)
     assert _warned(watch.run(data))
 
-    _hermes_says(tmp_path, TIMED_OUT)
-    http.set_transport_for_tests(_serve([]))   # it ended before it ever got through
+    _hermes_says(tmp_path, **UNREACHABLE)
+    http.set_transport_for_tests(_serve([]))   # it ended before it ever got through: no "ended" for it either
     assert [watch.run(data) for _ in range(3)] == ["", "", ""]
-    state = watch._load(data / watch.STATE_NAME, {})
-    assert "resend" not in state and "owed" not in state
-
-
-def test_a_long_outage_slows_the_resends_but_never_gives_up(tmp_path):
-    data = _installed(tmp_path)
-    said = []
-    for _ in range(watch.RESEND_FAST_TRIES + 4):
-        said.append(watch.run(data))
-        _hermes_says(tmp_path, TIMED_OUT)
-    assert [_warned(m) for m in said] == [True] * (watch.RESEND_FAST_TRIES + 1) + [False] * 3
-    state = watch._load(data / watch.STATE_NAME, {})
-    for entry in state["sent"].values():   # a quarter hour goes by
-        entry["at"] -= watch.RESEND_EVERY_S + 1
-    watch._save(data / watch.STATE_NAME, state)
-    assert _warned(watch.run(data))
-    _hermes_says(tmp_path)
-    assert watch.run(data) == "" and "owed" not in watch._load(data / watch.STATE_NAME, {})
+    assert "resend" not in watch._load(data / watch.STATE_NAME, {})

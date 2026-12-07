@@ -47,8 +47,7 @@ RUN_BUDGET_S = 100              # a run gives up after this (the job runs every 
 # `finally`): the next run takes it over, so a kill costs one check, not several.
 LOCK_STALE_S = RUN_BUDGET_S + 30
 EXTRAS_MIN_S = 10               # the freeze/rain heads-ups only start with this much of the budget left
-RESEND_FAST_TRIES = 5           # a warning that reached nobody goes out again at the next checks, this often,
-RESEND_EVERY_S = 15 * 60        # then every quarter hour for as long as it's in effect
+UNSURE_TRIES = 3                # a warning that may or may not have arrived is printed again at most this often
 _VTEC = re.compile(r"/[OTEX]\.([A-Z]{3})\.([A-Z]{4})\.([A-Z]{2})\.([A-Z])\.(\d{4})\.")
 
 
@@ -251,41 +250,39 @@ def _failed(state: dict[str, Any]) -> str | None:
     return None
 
 
-def _last_send_failed(data_dir: Path, printed_at: float) -> bool:
-    """Whether what the run at `printed_at` printed reached nobody, by Hermes's own record of the job
-    (cron/jobs.json, rewritten after every run). No record of that run (a crash or reboot mid-send), or a run cut
-    off, counts; so does a delivery error with `last_delivery_reached_none`. Not one that reached someone (a
-    second target failing), nor one Hermes queued to send itself. Anything unreadable counts as delivered."""
+def _last_send(data_dir: Path, printed_at: float) -> str | None:
+    """What became of what the run at `printed_at` printed, by Hermes's own record of the job (cron/jobs.json,
+    rewritten after every run). "lost": it reached nobody. "unsure": it may have arrived (a timeout, one of
+    several targets, a run cut off, or no record of it after a crash or reboot mid-send). None: delivered, queued
+    for Hermes to send itself, or nothing readable."""
     jobs = _load(data_dir.parent.parent / "cron" / "jobs.json", None)
     try:
         ran, job = max(((datetime.fromisoformat(j["last_run_at"]).timestamp(), j) for j in jobs["jobs"]
                         if Path(str(j.get("script") or "")).name == SCRIPT_NAME and j.get("last_run_at")),
                        key=lambda found: found[0])
     except (AttributeError, KeyError, TypeError, ValueError):  # (ValueError: no such job, too)
-        return False
+        return None
     if ran < printed_at or job.get("last_status") == "error":
-        return True
+        return "unsure"
     error = str(job.get("last_delivery_error") or "")
-    return bool(error and job.get("last_delivery_reached_none") and "queued" not in error.lower())
+    if not error or "queued" in error.lower() or "delivered without" in error:  # (without the topic, but sent)
+        return None
+    return "lost" if job.get("last_delivery_reached_none") else "unsure"
 
 
 def _take_back(state: dict[str, Any], data_dir: Path) -> None:
-    """The run before printed these warnings (`unconfirmed`). Any that reached nobody are `owed`: when due,
-    forget they were sent, so this check (or the next that reaches the NWS) sends those still in effect again."""
+    """The run before printed these warnings (`unconfirmed`, with how often each was repeated on doubt). If they
+    didn't arrive, forget they were sent, so this check (or the next that reaches the NWS) sends those still in
+    effect again: one that reached nobody for as long as it takes, a doubtful one UNSURE_TRIES times."""
     unconfirmed = state.pop("unconfirmed", None) or {}
-    owed = state.pop("owed", None) or {}
-    if unconfirmed and _last_send_failed(data_dir, float(state.get("printed_at") or 0)):
-        owed.update({key: int(tries) + 1 for key, tries in unconfirmed.items()})
+    outcome = _last_send(data_dir, float(state.get("printed_at") or 0)) if unconfirmed else None
+    if outcome is None:
+        return
     sent = state.get("sent") or {}
-    for key, tries in list(owed.items()):
-        entry = sent.get(key)
-        if entry is None:   # over
-            del owed[key]
-        elif tries <= RESEND_FAST_TRIES or time.time() - float(entry.get("at") or 0) >= RESEND_EVERY_S:
-            del owed[key], sent[key]
-            state.setdefault("resend", {})[key] = tries
-    if owed:
-        state["owed"] = owed
+    for key, doubts in unconfirmed.items():
+        doubts = int(doubts) + (outcome == "unsure")
+        if doubts <= UNSURE_TRIES and sent.pop(key, None) is not None:
+            state.setdefault("resend", {})[key] = doubts
 
 
 def _zone(config: dict[str, Any], lat: float, lon: float) -> tzinfo | None:
