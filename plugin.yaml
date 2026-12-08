@@ -1,8 +1,8 @@
 name: better-weather
-version: 0.9.7
+version: 0.9.8
 manifest_version: 2
 api_version: 1
-requires_hermes: ">=0.23.1"
+requires_hermes: ">=0.23.2"
 description: >
   Your agent's weather desk. Ask in plain words and get chat-ready answers from the official
   sources: conditions and forecasts, warnings matched to your exact spot (US, Canada, 38 European

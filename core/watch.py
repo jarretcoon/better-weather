@@ -640,4 +640,4 @@ def write_setup(*, hermes_home: Path, data_dir: Path, core_dir: Path, place: dic
     script.write_text(SCRIPT_TEMPLATE.format(core=str(core_dir), data=str(data_dir)), encoding="utf-8")
     return {"config": config, "script": str(script),
             "cron_command": (f'hermes cron create "every 2m" --no-agent --script {SCRIPT_NAME} '
-                             '--deliver telegram --name better-weather-alerts')}
+                             '--deliver telegram --name better-weather-alerts --no-wrap-response')}

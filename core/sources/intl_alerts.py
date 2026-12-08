@@ -50,7 +50,15 @@ _CA_SEVERITY = {"warning": "Severe", "watch": "Moderate", "advisory": "Minor", "
 def canada_fetch(lat: float, lon: float) -> http.Fetched:
     d = 0.02
     bbox = f"{lon - d:.3f},{lat - d:.3f},{lon + d:.3f},{lat + d:.3f}"
-    return http.get_json(ECCC, {"f": "json", "limit": 200, "bbox": bbox}, ttl=120, max_stale=10 * 60)
+    params = {"f": "json", "limit": 200, "bbox": bbox}
+    fetched = http.get_json(ECCC, params, ttl=120, max_stale=10 * 60)
+    if fetched.stale or (fetched.data or {}).get("features"):
+        return fetched   # (a saved copy already says so, and never gets a green check)
+    # Nothing for this spot is the usual case, but the service has also answered "no alerts" for all of Canada for a
+    # moment while it rebuilt its list: make sure it's listing something, then ask for the spot again, fresh.
+    if not (http.get_json(ECCC, {"f": "json", "limit": 1}, ttl=0, max_stale=0).data or {}).get("features"):
+        raise http.FetchError(fetched.url, "Environment Canada listed no alerts anywhere in Canada")
+    return http.get_json(ECCC, params, ttl=0, max_stale=10 * 60)
 
 
 def canada(lat: float, lon: float, fetched: http.Fetched | None = None) -> list[dict[str, Any]]:

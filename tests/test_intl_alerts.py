@@ -1,4 +1,5 @@
 import httpx
+import pytest
 from better_weather.core import http, places, report
 from better_weather.core.sources import intl_alerts
 
@@ -24,6 +25,39 @@ def test_canada_matches_the_exact_spot_and_sorts_warnings_first():
     out = intl_alerts.canada(49.15, -123.1)
     assert [a["event"] for a in out] == ["Wind warning", "Special weather statement"]
     assert out[0]["issued_by"].startswith("Environment and Climate Change Canada")
+
+
+def _eccc(spot_answers, country):
+    """Environment Canada, faked: the spot's answers in turn (then the last again) and the whole country's list."""
+    asked = []
+
+    def serve(request):
+        if "bbox" in request.url.params:
+            asked.append("spot")
+            return httpx.Response(200, json={"features": spot_answers[min(asked.count("spot"), len(spot_answers)) - 1]})
+        asked.append("country")
+        return httpx.Response(200, json={"features": country})
+
+    http.set_transport_for_tests(httpx.MockTransport(serve))
+    return asked
+
+
+def test_canada_with_nothing_listed_anywhere_is_not_an_all_clear():
+    _eccc([[]], country=[])
+    with pytest.raises(http.FetchError):
+        intl_alerts.canada(49.15, -123.1)
+
+
+def test_canada_asks_the_spot_again_when_its_first_answer_was_empty():
+    wind = _ca_feature("WW", "warning", "wind warning", SQUARE)
+    asked = _eccc([[], [wind]], country=[wind])
+    assert [a["event"] for a in intl_alerts.canada(49.15, -123.1)] == ["Wind warning"]
+    assert asked == ["spot", "country", "spot"]
+
+
+def test_canada_with_alerts_elsewhere_only_is_a_real_all_clear():
+    _eccc([[]], country=[_ca_feature("SW", "warning", "snowfall warning", ELSEWHERE)])
+    assert intl_alerts.canada(49.15, -123.1) == []
 
 
 def _ma_warning(event, level, regions, polygon=None, lang="en-GB"):
