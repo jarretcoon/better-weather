@@ -21,21 +21,6 @@ USAGE = ("/weather [place] · /weather forecast [place] · /weather hourly [plac
          "/weather satellite [loop] [place] · /weather air [place] · /weather history [YYYY-MM-DD]")
 
 
-def _forecast_text(r: dict[str, Any]) -> str:
-    lines = [f"{r['place']['name']} forecast"]
-    for p in r.get("periods") or []:
-        rain = f", {p['precip_chance_pct']}% precip" if p.get("precip_chance_pct") else ""
-        lines.append(f"{p['name']}: {p.get('sky')}, {p.get('high_or_low')} {p.get('temp')}°{rain}")
-    for d in (r.get("days") or []) + (r.get("extended_days") or []):
-        rain = f", {d['precip_chance_pct']}% precip" if d.get("precip_chance_pct") else ""
-        lines.append(f"{d['day']}: {d.get('sky')}, {d.get('high')}°/{d.get('low')}°{rain}")
-    for h in r.get("hours") or []:
-        rain = f", {h['precip_chance_pct']}%" if h.get("precip_chance_pct") else ""
-        lines.append(f"{h['time']}: {h.get('temp')}° {h.get('sky') or ''}{rain}".rstrip())
-    lines.extend(n for n in r.get("notes") or [] if n.startswith("⚠️"))
-    return "\n".join(lines)
-
-
 def _alerts_text(r: dict[str, Any]) -> str:
     if not r.get("alerts"):
         return r.get("summary") or "\n".join(r.get("notes") or ["No active alerts."])

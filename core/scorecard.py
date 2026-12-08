@@ -349,11 +349,3 @@ def report(place: Place, units_: str, days: int = 30) -> dict[str, Any]:
         result["notes"] = [f"Still learning: needs about {MIN_SAMPLES} checked days per source "
                            "before naming a winner."]
     return result
-
-
-def best_source(place: Place) -> str | None:
-    """Name of the most accurate next-day source here, once there's enough history; else None."""
-    try:
-        return report(place, "us", 30).get("most_accurate_tomorrow")
-    except Exception:
-        return None

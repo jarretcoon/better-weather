@@ -97,16 +97,17 @@ they're US-only: `push setup` refuses a place outside the NWS's area.
 ```bash
 hermes better-weather push setup                 # home, warnings + watches
 hermes better-weather push setup --freeze --rain # plus first-freeze and rain/snow-soon heads-ups
-hermes cron create "every 2m" --no-agent --script better-weather-alerts.py --deliver telegram --name better-weather-alerts
+hermes cron create "every 2m" --no-agent --script better-weather-alerts.py --deliver telegram --name better-weather-alerts --no-wrap-response
 hermes better-weather push check                 # what a run would send right now (sends nothing)
 hermes better-weather push off                   # pause (push on resumes)
 ```
 
-It keys each alert on the NWS event id, so routine updates stay quiet. The NWS's feed leaves out
-cancellation and upgrade notices, so an alert must be missing from two checks in a row (about 4
-minutes) before it is called ended; one replaced by a stronger alert from the same office (a watch
-by its warning, a gale warning by a storm warning) is called upgraded, not ended. An expiry notice
-ends an alert right away. An alert that starts later says so ("from tomorrow 3 AM to 9 PM").
+It keys each alert on the NWS event id, so routine updates stay quiet. A cancellation, upgrade or
+expiry notice ends an alert right away; one that only drops out of the NWS's feed must be missing
+from two checks in a row (about 4 minutes) first. One replaced by a stronger alert from the same
+office (a watch by its warning, a gale warning by a storm warning) is called upgraded, not ended.
+A warning that couldn't be delivered (the computer or your chat app offline) is sent again while it
+is still in effect. An alert that starts later says so ("from tomorrow 3 AM to 9 PM").
 The freeze heads-up comes at 3 PM, only for the first freezing night after a milder stretch (not
 every night of winter). The rain/snow heads-up comes only when it's dry now and rain or snow is
 likely within the hour, between 7 AM and 10 PM, at most every 3 hours. If the alert service is
@@ -167,7 +168,8 @@ agent where home is.
 - **Background work:** the forecast scorecard checks the home forecast a few times a day (a Hermes
   idle task; on Hermes versions without idle tasks it runs after a `weather` question instead, at
   most every 6 hours). The warning push runs only if you create its cron job yourself.
-- **Nothing else:** no shell commands, no credentials, no reading outside its own data.
+- **Nothing else:** no shell commands, no credentials, no reading outside its own data, except the
+  warning job's own record in `$HERMES_HOME/cron/jobs.json` (to see whether a warning arrived).
 
 ## Data sources and terms
 

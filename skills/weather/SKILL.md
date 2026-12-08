@@ -1,7 +1,7 @@
 ---
 name: weather
 description: How to answer weather questions with Better Weather — which tool to use, how to send its chat cards and radar/satellite pictures, how to talk about alerts safely, and how to set up warning pushes.
-version: 0.9.7
+version: 0.9.8
 metadata:
   hermes:
     tags: [weather, forecast, alerts, severe-weather, radar, satellite]
@@ -67,7 +67,8 @@ paragraphs or a table, and don't repeat what it says.
 ## Warning pushes (zero tokens)
 1. `hermes better-weather push setup [place] --level warnings|watches|all [--freeze] [--rain]`
 2. If there's no `better-weather-alerts` cron job, create one: `every 2m`, `no_agent: true`, script
-   `better-weather-alerts.py`, deliver to the user's chat. Quiet ticks send nothing.
+   `better-weather-alerts.py`, deliver to the user's chat, `wrap_response` off (so a warning arrives as the warning,
+   not behind a "Cronjob Response" header). Quiet ticks send nothing.
 3. `hermes better-weather push check` previews a run without sending.
 
 Briefs with the AI: `/blueprint better-weather:morning-brief`, `:week-ahead`, `:weekend-plan`.

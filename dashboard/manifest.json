@@ -1,1 +1,1 @@
-{ "name": "better-weather", "api": "plugin_api.py" }
+{ "name": "better-weather", "api": "plugin_api.py", "tab": { "hidden": true } }
