@@ -191,20 +191,27 @@ def _daily_from_periods(periods: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _unit_tag(r: dict[str, Any]) -> str:
+    """' · °C' on a metric card: its compact temperatures carry no unit of their own, so a bare '11° / 9°' for Paris
+    would read as Fahrenheit. (US cards stay as they were.)"""
+    return " · °C" if r.get("units") == "metric" else ""
+
+
 def forecast_card(r: dict[str, Any]) -> str:
     name = r["place"]["name"]
+    tag = _unit_tag(r)
     if r.get("hours"):
         rows = r["hours"]
         # every row from first to last, so the rows span the hours the header names (18 lines at most)
         stride = 1 if len(rows) <= 12 else 2 if len(rows) <= 24 else 3 if len(rows) <= 54 else 4
-        lines = [f"**{name}** · next {len(rows)} hours"]
+        lines = [f"**{name}** · next {len(rows)} hours{tag}"]
         for h in rows[::stride]:
             day = h["_day"] if isinstance(h.get("_day"), bool) else _daytime(h.get("time"))
             lines.append(f"{h.get('time')} {icon(h.get('sky'), day)} {_deg(h.get('temp'))}"
                          f"{_chance(h.get('precip_chance_pct'))}")
         lines.extend(n for n in r.get("notes") or [] if n.startswith("⚠️"))
         return "\n".join(lines)
-    lines = [f"**{name}** · forecast"]
+    lines = [f"**{name}** · forecast{tag}"]
     if r.get("periods"):
         lines.extend(_daily_from_periods(r["periods"]))
     for d in (r.get("days") or []) + (r.get("extended_days") or []):
