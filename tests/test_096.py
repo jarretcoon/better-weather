@@ -248,6 +248,20 @@ def test_consumers_get_the_corrected_times():
 
 # --- the hourly card, airport forecasts, the cache --------------------------------------------------------------
 
+def test_a_metric_forecast_card_says_celsius_and_a_us_one_stays_as_it_was():
+    """A bare '11° / 9°' for Paris read as Fahrenheit (2026-12-16); the compact lines carry no unit of their own."""
+    days = [{"day": "Thu Dec 17", "high": 11, "low": 9, "sky": "Light rain", "precip_chance_pct": 53}]
+    hours = [{"time": "5 AM", "temp": 10, "sky": "Cloudy"}]
+    place = {"name": "Paris"}
+    def head(**r):
+        return display.forecast_card({"place": place, **r}).splitlines()[0]
+
+    assert head(days=days, units="metric") == "**Paris** · forecast · °C"
+    assert head(hours=hours, units="metric") == "**Paris** · next 1 hours · °C"
+    assert head(days=days, units="us") == "**Paris** · forecast"
+    assert head(days=days) == "**Paris** · forecast"
+
+
 def test_the_hourly_card_shows_its_warnings():
     card = display.forecast_card({"place": {"name": "Ames"}, "hours": [{"time": "1 AM", "temp": 40, "sky": "Clear"}],
                                   "notes": ["⚠️ NWS hourly forecast could not be refreshed", "an aside"]})
