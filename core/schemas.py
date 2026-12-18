@@ -15,7 +15,8 @@ _LOCATION = {
 _UNITS = {
     "type": "string",
     "enum": ["us", "metric"],
-    "description": "Override the user's unit setting (us = °F/mph/in, metric = °C/km/h/mm).",
+    "description": ("Leave this out: the user's own unit setting applies, even for a place abroad. Set it only when "
+                    "the user asks for other units (us = °F/mph/in, metric = °C/km/h/mm)."),
 }
 
 WEATHER: dict[str, Any] = {
