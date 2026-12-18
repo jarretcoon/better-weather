@@ -175,6 +175,14 @@ def test_schemas_are_well_formed(schema):
     assert len(schema["description"].split(". ")[0]) <= 60, schema["description"].split(". ")[0]
 
 
+def test_the_ai_is_told_to_keep_the_users_units():
+    """Chino picked metric for Paris on its own (2026-12-16); the user's setting is what applies unless they ask."""
+    text = schemas._UNITS["description"]
+    assert text.startswith("Leave this out") and "Set it only when the user asks" in text
+    assert all(s["parameters"]["properties"]["units"] is schemas._UNITS
+               for s in schemas.ALL if "units" in s["parameters"]["properties"])
+
+
 def test_numpy_is_not_loaded_just_by_loading_the_plugin():
     import subprocess
     import sys

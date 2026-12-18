@@ -1,7 +1,7 @@
 ---
 name: weather
 description: How to answer weather questions with Better Weather — which tool to use, how to send its chat cards and radar/satellite pictures, how to talk about alerts safely, and how to set up warning pushes.
-version: 0.9.9
+version: 0.9.10
 metadata:
   hermes:
     tags: [weather, forecast, alerts, severe-weather, radar, satellite]
@@ -63,6 +63,7 @@ paragraphs or a table, and don't repeat what it says.
   forecast models for the last few days), so say "about".
 - The scorecard needs about two weeks of data before it names a winner.
 - Mention a stale or backup source in a few words when a note says so. Keep the units returned.
+- Use the user's units, even for a place abroad: leave `units` out unless they ask for Celsius or Fahrenheit.
 
 ## Warning pushes (zero tokens)
 1. `hermes better-weather push setup [place] --level warnings|watches|all [--freeze] [--rain]`
