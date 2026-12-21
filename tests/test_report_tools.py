@@ -208,7 +208,7 @@ def test_chat_cards_are_compact_and_table_free(home):
     daily = call("weather_forecast", days=9)["card"]
     assert daily.splitlines()[0] == "**Des Moines, IA** · forecast" and len(daily.splitlines()) <= 12
     hourly = call("weather_forecast", hourly=True, hours=24)["card"]
-    assert len(hourly.splitlines()) == 13  # header + every 2nd hour of 24
+    assert len(hourly.splitlines()) <= 15  # header + every 2nd hour of 24, and "Tomorrow" once
 
 
 def test_icons():

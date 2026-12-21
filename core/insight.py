@@ -51,6 +51,7 @@ def confidence(place: Place, units_: str, days: int = 7) -> dict[str, Any]:
     notes: list[str] = []
     runs: dict[str, dict[str, Any]] = {}
     used: list[str] = []
+    zone: str | None = None
     for model, label in ENSEMBLES:
         try:
             fetched = http.get_json(ENSEMBLE_URL, {
@@ -61,21 +62,26 @@ def confidence(place: Place, units_: str, days: int = 7) -> dict[str, Any]:
             notes.append(f"{label} unavailable ({exc})")
             continue
         runs[model] = (fetched.data or {}).get("daily") or {}
+        zone = zone or (fetched.data or {}).get("timezone")
         used.append(label)
     if not runs:
         raise http.FetchError(ENSEMBLE_URL, "; ".join(notes) or "no ensemble data")
-    times = next(iter(runs.values())).get("time") or []
+    # by date, not by position: a saved copy from before midnight starts a day earlier than a fresh one
+    at = {model: {str(t)[:10]: i for i, t in enumerate(d.get("time") or [])} for model, d in runs.items()}
+    today = now_utc().astimezone(units.zone(place.timezone or zone)).date().isoformat()
+    times = sorted({day for index in at.values() for day in index if day >= today})
     metric = units_ == "metric"
 
     def t(c: float) -> int:
         return round(c) if metric else round(units.c_to_f(c))
 
     out_days = []
-    for i, day in enumerate(times[:days]):
-        highs = [v for d in runs.values() for v in _members(d, "temperature_2m_max", i)]
-        lows = [v for d in runs.values() for v in _members(d, "temperature_2m_min", i)]
-        rain = [v for d in runs.values() for v in _members(d, "precipitation_sum", i)]
-        snow = [v for d in runs.values() for v in _members(d, "snowfall_sum", i)]
+    for day in times[:days]:
+        have = [(d, at[m][day]) for m, d in runs.items() if day in at[m]]
+        highs = [v for d, i in have for v in _members(d, "temperature_2m_max", i)]
+        lows = [v for d, i in have for v in _members(d, "temperature_2m_min", i)]
+        rain = [v for d, i in have for v in _members(d, "precipitation_sum", i)]
+        snow = [v for d, i in have for v in _members(d, "snowfall_sum", i)]
         if not highs:
             continue
         n = len(highs)
@@ -176,7 +182,9 @@ ALIASES = {"walking": "walk", "jog": "run", "running": "run", "jogging": "run", 
            "cycling": "bike", "ride": "bike", "mowing": "mow", "mow the lawn": "mow", "lawn": "mow",
            "bbq": "grill", "barbecue": "grill", "grilling": "grill", "patio": "outdoor", "picnic": "outdoor",
            "outside": "outdoor", "wash the car": "car_wash", "car wash": "car_wash", "carwash": "car_wash",
-           "stars": "stargazing", "astronomy": "stargazing"}
+           "stars": "stargazing", "astronomy": "stargazing", "stargaze": "stargazing", "star gazing": "stargazing",
+           "see the stars": "stargazing", "walk the dog": "walk", "dog walk": "walk", "hike": "walk", "hiking": "walk",
+           "cycle": "bike", "bike ride": "bike", "golfing": "golf", "cookout": "grill", "washing the car": "car_wash"}
 HOURLY = ("temperature_2m,apparent_temperature,dew_point_2m,precipitation_probability,precipitation,"
           "wind_speed_10m,wind_gusts_10m,cloud_cover,uv_index,is_day,weather_code")
 
@@ -273,8 +281,9 @@ def best_time(place: Place, activity: Any, units_: str, clock: str, days: int = 
         feels_v = [f for f in feels if f is not None]
         pop = max((units.num(r.get("precipitation_probability")) or 0) for r, _, _ in win)
         wind = max((units.num(r.get("wind_speed_10m")) or 0) for r, _, _ in win)
-        rng = (f"{round(min(feels_v))}–{round(max(feels_v))}°C" if metric else
-               f"{round(units.c_to_f(min(feels_v)))}–{round(units.c_to_f(max(feels_v)))}°F") if feels_v else None
+        ends = [round(f if metric else units.c_to_f(f)) for f in (min(feels_v), max(feels_v))] if feels_v else []
+        rng = (f"{ends[0]}" if ends[0] == ends[1] else f"{ends[0]}–{ends[1]}") + ("°C" if metric else "°F") \
+            if ends else None
         issues = sorted({w for _, _, ws in win for w in ws})
         return {k: v for k, v in {
             "from": units.day_clock(start, clock, now), "to": units.clock(end, clock),

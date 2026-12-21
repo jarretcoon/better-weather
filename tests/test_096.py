@@ -125,7 +125,7 @@ def test_severe_with_nothing_answering_claims_nothing(home):
     assert "official watches and warnings, the SPC outlook, the model forecast" in r["summary"]
     assert "sources" not in r, "SPC isn't a source when none of its outlooks answered"
     said = commands.run("severe 41.6,-93.6")
-    assert "Couldn't check" in said and "⚠️ Watches and warnings could not be checked" in said, "the notes too"
+    assert "⚠️ Couldn't check: official watches and warnings" in said and "Don't take this as an all-clear" in said
 
 
 def test_severe_says_only_what_was_read():

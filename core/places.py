@@ -46,6 +46,7 @@ _COUNTRY_ALIASES = {
 _HOME_WORDS = {"", "home", "here", "my house", "my place", "house", "local", "my area", "me"}
 _COORDS = re.compile(r"^\s*(-?\d{1,2}(?:\.\d+)?)\s*[, ]\s*(-?\d{1,3}(?:\.\d+)?)\s*$")
 _ZIP = re.compile(r"^\d{5}(?:-\d{4})?$")
+_TRAILING_ZIP = re.compile(r"(?:^|\s+)\d{5}(?:-\d{4})?$")
 _ICAO = re.compile(r"^[A-Z][A-Z0-9]{3}$")
 _IATA = re.compile(r"^[A-Za-z]{3}$")
 # US territories: the geocoder files them under their own country code, not under "US"
@@ -187,9 +188,9 @@ def _matches(result: dict[str, Any], qualifier: str) -> bool:
     return q in {admin1, country_name, country.lower()} or admin1.startswith(q) or country_name.startswith(q)
 
 
-def _geocode(name: str) -> list[dict[str, Any]]:
+def _geocode(name: str, count: int = 10) -> list[dict[str, Any]]:
     try:
-        return openmeteo.geocode(name)
+        return openmeteo.geocode(name, count)
     except http.FetchError as exc:
         raise PlaceError(f"Place search is unavailable right now ({exc}).",
                          "Try again, or pass coordinates like '41.6,-93.6'.") from exc
@@ -229,16 +230,34 @@ def _abroad_note(head: str, picked: dict[str, Any], results: list[dict[str, Any]
             f"like '{name}, {_STATE_NAMES[str(us['admin1']).lower()]}'.")
 
 
+def _named_state(text: str) -> str | None:
+    """'Newport Rhode Island' -> 'Newport, Rhode Island'; None when it doesn't end in a state's name or code."""
+    words = text.split()
+    for n in (3, 2, 1):
+        if len(words) > n and _state_code(" ".join(words[-n:])):
+            return f"{' '.join(words[:-n])}, {' '.join(words[-n:])}"
+    return None
+
+
 def _search(text: str) -> Place:
     parts = [p.strip() for p in text.split(",") if p.strip()]
     if not parts:
         raise PlaceError("Empty place name.")
     head, qualifiers = parts[0], parts[1:]
+    if qualifiers:   # "Portland, ME 04101", "Springfield, IL, 62701": the state is what tells them apart
+        last = _TRAILING_ZIP.sub("", qualifiers[-1]).strip()
+        qualifiers = [*qualifiers[:-1], *([last] if last else [])]
     state = next((c for c in map(_state_code, qualifiers) if c), None)
     head = _RENAMED.get((head.lower(), state), head) if state else head
     results = _geocode(head)
+    if qualifiers and results and not _found(results, head, qualifiers):
+        # the ten biggest places by that name can all be somewhere else: Jackson, WY is the 13th Jackson, and
+        # its weather and alerts came back as Jackson, Mississippi's (2026-12-21)
+        results = _geocode(head, 100)
     if not results and qualifiers:
         results = _geocode(text)
+    if not results and not qualifiers and (split := _named_state(text)):   # "Jackson Wyoming"
+        return _search(split)
     others = _respellings(head) if not _found(results, head, qualifiers) else []
     if others:
         # "St Paul, MN" finds nothing in Minnesota; "Saint Paul, MN" does. Of the other spellings' answers, the
@@ -265,12 +284,10 @@ def _search(text: str) -> Place:
         if filtered:
             return _from_result(filtered[0], "search")
         if state:
-            # a US state was named: the closest US place, never one in another country ("Barrow, AK" isn't England)
-            us = [r for r in results if str(r.get("country_code") or "").upper() in ("US", state)]
-            if not us:
-                raise PlaceError(f"Couldn't find '{parts[0]}' in {US_STATES[state]}.",
-                                 "Check the spelling, or try a ZIP code, an airport code like KDSM, or coordinates.")
-            return _from_result(us[0], "search", note=f"No exact match for '{text}'; using the closest US result.")
+            # a US state was named: never a place in another country ("Barrow, AK" isn't England)
+            # nor one in another state: its "no active alerts" would be about somewhere else
+            raise PlaceError(f"Couldn't find '{parts[0]}' in {US_STATES[state]}.",
+                             "Check the spelling, or try a ZIP code, an airport code like KDSM, or coordinates.")
         return _from_result(results[0], "search",
                             note=f"No exact match for '{text}'; using the closest result.")
     return _from_result(results[0], "search", note=_abroad_note(head, results[0], results))
@@ -374,7 +391,7 @@ def _zip(text: str) -> Place:
         results = openmeteo.geocode(code)
     except http.FetchError as exc:
         raise PlaceError(f"ZIP lookup is unavailable right now ({exc}).") from exc
-    us = [r for r in results if str(r.get("country_code") or "").upper() == "US"]
+    us = [r for r in results if str(r.get("country_code") or "").upper() in ("US", *_TERRITORIES)]   # 96910 is Guam
     if not us:
         raise PlaceError(f"Couldn't find US ZIP code {code}.")
     place = _from_result(us[0], "zip")

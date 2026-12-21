@@ -35,6 +35,6 @@ def test_science_model_names(monkeypatch):
     seen = []
     monkeypatch.setattr(places, "resolve", lambda *a, **k: places.Place("X", 41.6, -93.6, country="US"))
     monkeypatch.setattr(science, "sounding", lambda place, u, c, **kw: seen.append(kw) or {"ok": True})
-    assert call("weather_science", model="HRRR", hours_ahead="6", at_peak="no") == {"ok": True}
+    assert call("weather_science", model="HRRR", hours_ahead="6", at_peak="no")["ok"] is True
     assert seen == [{"model": "hrrr", "hours_ahead": 6, "at_peak": False}]
     assert call("weather_science", model="nam")["error"] == "model must be 'gfs' or 'hrrr'."

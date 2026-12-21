@@ -11,7 +11,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from . import cache, climate, http, places, report, settings, visuals, watch
+from . import cache, cards, climate, http, places, report, settings, visuals, watch
 from .sources import acis, nws, openmeteo, spc
 from .sources import radar as radar_src
 from .sources import satellite as sat_src
@@ -19,18 +19,6 @@ from .sources import satellite as sat_src
 USAGE = ("/weather [place] · /weather forecast [place] · /weather hourly [place] · "
          "/weather alerts [place] · /weather severe [place] · /weather radar [loop] [place] · "
          "/weather satellite [loop] [place] · /weather air [place] · /weather history [YYYY-MM-DD]")
-
-
-def _alerts_text(r: dict[str, Any]) -> str:
-    if not r.get("alerts"):
-        return r.get("summary") or "\n".join(r.get("notes") or ["No active alerts."])
-    lines = [f"{r['count']} active alert(s) for {r.get('where')}"]
-    for a in r["alerts"]:
-        mark = "🚨" if a.get("life_threatening") else "⚠️"
-        lines.append(f"{mark} {a['event']}" + (f" until {a['ends']}" if a.get("ends") else ""))
-        if a.get("headline"):
-            lines.append(f"   {a['headline']}")
-    return "\n".join(lines)
 
 
 def run(raw_args: str) -> str:
@@ -47,12 +35,9 @@ def run(raw_args: str) -> str:
         if sub == "hourly":
             return report.forecast(places.resolve(rest), s.units, s.clock, hourly=True, hours=12)["card"]
         if sub == "alerts":
-            r = report.alerts(places.resolve(rest), None, s.clock)
-            return r.get("card") or _alerts_text(r)
+            return report.alerts(places.resolve(rest), None, s.clock)["card"]
         if sub == "severe":
-            r = report.severe(places.resolve(rest), s.units, s.clock)
-            warnings = "".join(f"\n{n}" for n in r.get("notes") or [] if n.startswith("⚠️"))
-            return f"{r['place']['name']} severe weather\n{r.get('summary', '')}{warnings}"
+            return report.severe(places.resolve(rest), s.units, s.clock)["card"]
         if sub in {"radar", "satellite"}:
             loop = rest.lower().startswith("loop")
             where = rest[4:].strip() if loop else rest
@@ -62,42 +47,22 @@ def run(raw_args: str) -> str:
                 r = visuals.satellite(places.resolve(where), loop=loop, clock=s.clock)
             if "error" in r:
                 return str(r["error"])
-            when = f", {r['image_time']}" if r.get("image_time") else ""
             notes = "".join(f"\n{n}" for n in r.get("notes") or [])
-            return f"{r['source']}{when}{notes}\n{r['media']}"
+            return f"{r['caption']}{notes}\n{r['media']}"
         if sub == "air":
-            return _air_text(climate.air(places.resolve(rest), s.clock))
+            return cards.air_card(climate.air(places.resolve(rest), s.clock))
         if sub == "history":
             day, where = _split_day(rest)
             try:
                 r = climate.history(places.resolve(where), day, None, s.units)
             except ValueError as exc:
                 return str(exc)
-            return _history_text(r)
+            return cards.history_card(r)
         return report.now(places.resolve(raw_args), s.units, s.clock)["card"]
     except places.PlaceError as exc:
         return f"{exc}" + (f"\n{exc.hint}" if exc.hint else "") + f"\nUsage: {USAGE}"
     except http.FetchError as exc:
         return f"Weather service unavailable right now: {exc}"
-
-
-def _air_text(r: dict[str, Any]) -> str:
-    aq = r.get("air_quality") or {}
-    lines = [f"{r['place']['name']} air"]
-    if aq.get("index") is not None:
-        main = f", mostly {aq['main_pollutant']}" if aq.get("main_pollutant") else ""
-        lines.append(f"{aq.get('scale')} {aq['index']}: {aq.get('category')}{main}")
-    worst = r.get("next_24h_worst_air")
-    if worst:
-        lines.append(f"Worst next 24 h: {worst['value']} ({worst.get('category')}) around {worst['at']}")
-    uv = r.get("next_24h_peak_uv")
-    if uv:
-        lines.append(f"UV peaks at {uv['value']} ({uv.get('level')}) around {uv['at']}")
-    if r.get("pollen"):
-        active = ", ".join(f"{k} {v}" for k, v in r["pollen"].items() if v and v != "none")
-        lines.append(f"Pollen: {active or 'none'}")
-    lines.extend(n for n in r.get("notes") or [] if "smoke" in n)
-    return "\n".join(lines)
 
 
 def _split_day(rest: str) -> tuple[str, str]:
@@ -112,26 +77,6 @@ def _split_day(rest: str) -> tuple[str, str]:
         if head:
             return head, " ".join(words[n:])
     return "yesterday", rest
-
-
-def _history_text(r: dict[str, Any]) -> str:
-    lines = [f"{r['place']['name']}, {r['from']}" + (f" to {r['to']}" if r["to"] != r["from"] else "")]
-    for d in r.get("days") or []:
-        bits = [f"high {d.get('high')}°", f"low {d.get('low')}°"]
-        if d.get("precip"):
-            bits.append(f"precip {d['precip']}")
-        if d.get("snow"):
-            bits.append(f"snow {d['snow']}")
-        lines.append(f"{d['date']}: " + ", ".join(bits) + (" (estimate)" if d.get("estimated") else ""))
-    comp = r.get("normals_and_records") or {}
-    if comp.get("normal_high") is not None:
-        lines.append(f"Normal {comp.get('normal_high')}°/{comp.get('normal_low')}°")
-    if comp.get("record_high"):
-        lines.append(f"Records: high {comp['record_high']}, low {comp.get('record_low')}"
-                     + (f" (since {comp['records_since']})" if comp.get("records_since") else ""))
-    if r.get("sources"):
-        lines.append("Source: " + "; ".join(r["sources"]))
-    return "\n".join(lines)
 
 
 def slash_command(raw_args: str = "", **_kwargs: Any) -> str:

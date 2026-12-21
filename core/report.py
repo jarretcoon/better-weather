@@ -13,7 +13,7 @@ from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from time import monotonic
 from typing import Any, TypeVar
 
-from . import astro, display, http, units
+from . import astro, cards, display, http, units
 from .clock import now_utc
 from .places import Place
 from .sources import iem, intl_alerts, nws, openmeteo, radar, spc
@@ -205,8 +205,11 @@ def _is_daytime(sun: tuple[str, str] | None, hour: int, at: datetime | None = No
     if sun:
         try:
             up, down = (int(x[:2]) * 60 + int(x[3:5]) for x in sun)
+            middle = hour * 60 + 30
+            if down < up:  # it sets after midnight (Fairbanks in June, 12:47 AM)
+                return middle >= up or middle < down
             if up != down:  # the same time for both: no sunrise or sunset that day (far north or south)
-                return up <= hour * 60 + 30 < down
+                return up <= middle < down
         except ValueError:
             pass
     if at is not None:
@@ -352,7 +355,8 @@ def _compact_alerts(alerts: list[dict[str, Any]], fmt: _Fmt) -> list[dict[str, A
     for a in alerts:
         item = {**a}
         _mark_upcoming(item, fmt)
-        out.append(_brief_alert(item | {"starts": fmt.at(a.get("starts")), "until": fmt.at(a.get("ends"))}))
+        out.append(_brief_alert(item | {"starts": fmt.at(a.get("starts")), "until": fmt.at(a.get("ends")),
+                                        "what": display.expected(a.get("description"))}))
     return out
 
 
@@ -361,8 +365,8 @@ def _brief_alert(a: dict[str, Any]) -> dict[str, Any]:
     entry: dict[str, Any] = {"event": a.get("event"), "severity": a.get("severity")}
     if a.get("upcoming"):
         entry |= {"upcoming": True, "starts": a.get("starts")}
-    return entry | {"until": a.get("until"), "headline": a.get("headline"),
-                    "life_threatening": a.get("life_threatening") or None}
+    return _clean(entry | {"until": a.get("until"), "headline": a.get("headline"), "what": a.get("what"),
+                           "life_threatening": a.get("life_threatening") or None})
 
 
 def _clean(d: dict[str, Any]) -> dict[str, Any]:
@@ -389,6 +393,7 @@ def now(place: Place, units_: str, clock: str) -> dict[str, Any]:
     if point:
         obs_job = jobs.start("NWS observation", _observation, point, place, om_job.future)
         fc_job = jobs.start("NWS forecast", nws.forecast, point, metric=metric)
+    if point or not nws_known:   # the alerts take the coordinates themselves: a failed grid lookup needn't cost them
         al_job = jobs.start("NWS alerts", nws.alerts_at, place.lat, place.lon)
 
     om = om_job.result(notes)
@@ -629,12 +634,13 @@ def forecast(place: Place, units_: str, clock: str, *, days: int = 7, hourly: bo
     days = max(1, min(int(days or 7), 16))
     hours = max(1, min(int(hours or 24), 72))
     jobs = _Jobs()
-    point = _nws_point(place, notes)
+    point, known = _nws_lookup(place, notes)
     metric = units_ == "metric"
 
     om_job = jobs.start("Open-Meteo forecast", openmeteo.forecast, place.lat, place.lon,
                         max(days, 4 if hourly else days))
     nws_job = jobs.start("NWS forecast", nws.forecast, point, hourly=hourly, metric=metric) if point else None
+    al_job = jobs.start("NWS alerts", nws.alerts_at, place.lat, place.lon) if point or not known else None
     om = om_job.result(notes)
     nws_fc = nws_job.result(notes) if nws_job else None
     fmt = _Fmt(units_, clock, _place_tz(place, point, om))
@@ -668,6 +674,14 @@ def forecast(place: Place, units_: str, clock: str, *, days: int = 7, hourly: bo
             result["days"] = _om_days(om, fmt, days)
             if result["days"]:
                 sources.append("Open-Meteo")
+    if al_job is not None:   # a week that has a Winter Storm Warning in it says so
+        al = al_job.result(notes)
+        old = stale_alerts_note("NWS alerts", al)
+        if al is None:
+            notes.append("⚠️ Alerts could not be checked right now — don't assume there are none")
+        else:
+            result["alerts"] = _compact_alerts(nws.normalize_alerts(al.data), fmt)
+            notes += [n for n in (old, COPY_NOTE if iem.is_copy(al.data) else None) if n]
     if om is not None:
         _stale_note("Open-Meteo", om, notes)
     if not (result.get("hours") or result.get("periods") or result.get("days")):
@@ -860,7 +874,7 @@ def severe(place: Place, units_: str, clock: str) -> dict[str, Any]:
     # SPC is its own service: with the NWS grid lookup down, still try it for a lower-48 spot
     in_spc_area = (bool(point) or not known) and radar.in_conus(place.lat, place.lon)
     spc_job = jobs.start("SPC outlook", spc.risk_at, place.lat, place.lon) if in_spc_area else None
-    al_job = jobs.start("NWS alerts", nws.alerts_at, place.lat, place.lon) if point else None
+    al_job = jobs.start("NWS alerts", nws.alerts_at, place.lat, place.lon) if point or not known else None
     om = om_job.result(notes)
     risk = spc_job.result(notes) if spc_job else None
     al = al_job.result(notes) if al_job else None
@@ -959,12 +973,13 @@ def severe(place: Place, units_: str, clock: str) -> dict[str, Any]:
     else:
         failed.append(NO_MODEL)
     result["notes"] = notes
-    result["summary"] = severe_text(result, alerts_checked=al is not None and old is None, failed=failed)
+    alerts_checked = al is not None and old is None
+    result["summary"] = severe_text(result, alerts_checked=alerts_checked, failed=failed)
     result["sources"] = [s for s in ("NOAA Storm Prediction Center" if result.get("spc_outlook") else None,
                                       (iem.SOURCE if iem.is_copy(al.data) else "NWS alerts") if al is not None
                                       else None,
                                       "Open-Meteo" if model_read else None) if s]
-    return _clean(result)
+    return display.card_first(_clean(result), cards.severe_card(result, alerts_checked, failed))
 
 
 def _is_storm(alert: dict[str, Any]) -> bool:

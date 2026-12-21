@@ -141,6 +141,18 @@ def _area_key(text: Any) -> str:
     return " ".join(w for w in _fold(text).split() if w not in _AREA_WORDS)
 
 
+# MeteoAlarm lists areas in the country's own language; the place search answers in English
+_LOCAL_NAMES = {
+    "sicily": "sicilia", "tuscany": "toscana", "lombardy": "lombardia", "piedmont": "piemonte", "apulia": "puglia",
+    "sardinia": "sardegna", "aosta valley": "valle d aosta", "the marches": "marche", "latium": "lazio",
+    "attica": "attiki", "crete": "kriti", "central macedonia": "kentriki makedonia", "thessaly": "thessalia",
+    "vienna": "wien", "tyrol": "tirol", "styria": "steiermark", "carinthia": "karnten", "lower austria":
+    "niederosterreich", "upper austria": "oberosterreich", "prague": "praha", "lisbon": "lisboa",
+    "copenhagen": "kobenhavn", "warsaw": "warszawa", "bucharest": "bucuresti", "belgrade": "beograd",
+    "munich": "munchen", "cologne": "koln", "nuremberg": "nurnberg", "hanover": "hannover",
+}
+
+
 def _names_in(area: str, names: list[str]) -> bool:
     """Whole-name match only: 'Madrid' is not 'Sierra de Madrid', 'Flanders' is not 'West Flanders'."""
     key = _area_key(area)
@@ -201,6 +213,7 @@ def europe(country: str, lat: float, lon: float, names: Iterable[str | None] = (
     """*names* (town, county/department, region) match warnings that list areas by name only."""
     slug = EU_SLUGS[country]
     wanted = [n for n in (_area_key(x) for x in names) if len(n) >= 3]
+    wanted += [_LOCAL_NAMES[n] for n in wanted if n in _LOCAL_NAMES]
     named: list[dict[str, Any]] = []
     unmapped = 0  # active warnings with no map area: a spot can't be called clear while any exist
     url = METEOALARM.format(slug=slug)

@@ -30,6 +30,7 @@ from typing import Any
 
 from . import http, units
 from .clock import now_utc
+from .display import calm_headline, expected
 from .sources import iem, nws, openmeteo
 
 logger = logging.getLogger(__name__)
@@ -178,13 +179,32 @@ def _format_new(alert: dict[str, Any], place: str, fmt_time: Any, now: datetime)
         extra.append(f"gusts to {details['maxWindGust'].lower()}")
     if extra:
         lines.append(" · ".join(extra))
-    if alert.get("headline"):
-        lines.append(_flat(alert["headline"]))
+    said = expected(alert.get("description"), 280) or calm_headline(alert)
+    if said:
+        lines.append(said)
     instruction = _flat(alert.get("instruction") or "", INSTRUCTION_CHARS)
     if instruction:
         lines.append(instruction)
     lines.append("— National Weather Service")
     return "\n".join(lines)
+
+
+_THREAT = {"CATASTROPHIC": 4, "DESTRUCTIVE": 3, "CONSIDERABLE": 2, "OBSERVED": 1}
+STARTS_EARLIER = timedelta(minutes=60)   # a start moved up by this much is worth a push
+
+
+def threat(alert: dict[str, Any]) -> int:
+    """How dangerous the NWS says this warning is, by its own damage-threat tags (0: none). A warning keeps its number
+    when it is raised to an emergency, so only this tells the two apart."""
+    details = alert.get("details") or {}
+    return max((_THREAT.get(str(details.get(k) or "").upper(), 0) for k in (
+        "tornadoDamageThreat", "flashFloodDamageThreat", "thunderstormDamageThreat", "tornadoDetection")), default=0)
+
+
+def still_on(alert: dict[str, Any]) -> bool:
+    """An "expired" notice goes out 10-25 minutes early ("will expire at 4 PM"): until then the warning is in effect."""
+    ends = units.parse_time(alert.get("ends"))
+    return ends is not None and ends.tzinfo is not None and ends > now_utc()
 
 
 def _flat(text: Any, limit: int | None = None) -> str:
@@ -375,7 +395,7 @@ def check(config: dict[str, Any], state: dict[str, Any], *,
         if action is None:  # no VTEC: follow references so an update keeps the key it was pushed under
             refs = set(alert.get("references") or []) | {alert["id"]}
             key = next((k for k, entry in sent.items() if entry.get("id") in refs), key)
-        if action in _OVER:
+        if action in _OVER and not (action == "EXP" and still_on(alert)):
             over[key] = _OVER[action]
             continue
         if _wanted(alert["event"], level, bool(alert.get("life_threatening"))):
@@ -387,16 +407,25 @@ def check(config: dict[str, Any], state: dict[str, Any], *,
         previous, doubts = sent.get(key), 0
         if previous is not None and "owed" in previous and time.time() >= float(previous.get("after") or 0):
             previous, doubts = None, previous["owed"]   # it never arrived, and it's due again
-        if previous is None:
+        level_now = threat(alert)
+        worse = previous is not None and "owed" not in previous and level_now > int(previous.get("threat", level_now))
+        if previous is None or worse:
             source = "\n(From Iowa State's copy of NWS warnings: the NWS didn't answer.)" if via_copy else ""
-            messages.append(_format_new(alert, place, fmt_time, now) + source)
+            messages.append(("🔺 This warning is now more dangerous.\n" if worse else "")
+                            + _format_new(alert, place, fmt_time, now) + source)
             sent[key] = {"event": alert["event"], "ends": alert.get("ends"), "id": alert["id"],
-                         "at": time.time(), "missed": 0}
+                         "at": time.time(), "missed": 0, "threat": level_now, "starts": alert.get("starts")}
             state.setdefault("unconfirmed", {})[key] = doubts
             continue
         previous["missed"] = 0
         previous.pop("gone_at", None)
         previous["id"] = alert["id"]
+        previous["threat"] = level_now
+        was, new_start = units.parse_time(previous.get("starts")), units.parse_time(alert.get("starts"))
+        if (was and new_start and was - new_start >= STARTS_EARLIER and was > now and "owed" not in previous):
+            when = f"from {fmt_time(alert.get('starts'))}" if new_start > now + STARTS_LATER else "now"
+            messages.append(f"⏩ {alert['event']} for {place} starts sooner: {when}.")
+        previous["starts"] = alert.get("starts")
         new_end = alert.get("ends")
         if new_end and new_end != previous.get("ends"):
             old_dt, new_dt = units.parse_time(previous.get("ends")), units.parse_time(new_end)
