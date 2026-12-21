@@ -92,6 +92,36 @@ def test_best_time_finds_the_dry_mild_window():
     assert insight.activity_name("BBQ") == "grill" and insight.activity_name("frisbee") == "outdoor"
 
 
+def _nights(start: str, cloud: int = 0) -> dict:
+    rows = [{"apparent_temperature": 15, "is_day": 1 if 7 <= h % 24 < 17 else 0, "cloud_cover": cloud}
+            for h in range(72)]
+    return _hourly(start, rows)
+
+
+def _stars(now: datetime, cloud: int = 0, days: int = 1) -> dict:
+    clock.freeze_for_tests(now)
+    payload = _nights(now.strftime("%Y-%m-%dT00:00"), cloud)
+    http.set_transport_for_tests(httpx.MockTransport(lambda r: httpx.Response(200, json=payload)))
+    return insight.best_time(DSM, "stargaze", "us", "12h", days=days)
+
+
+def test_stargazing_wants_a_dark_sky_not_just_a_clear_one():
+    # two days before the full moon of Dec 23, 2026: up nearly all night
+    full = _stars(datetime(2026, 12, 21, 21, 0, tzinfo=UTC))
+    best = full["best_windows"][0]
+    assert best["score"] < 70 and "bright moon in the sky" in best["watch_out_for"]
+    assert full["notes"] == ["Nothing great; these are the least bad times."]
+
+
+def test_stargazing_on_a_moonless_night_starts_when_it_is_dark():
+    # the new moon of Dec 9, 2026; the sun sets about 4:43 PM and it is dark an hour later
+    new = _stars(datetime(2026, 12, 8, 21, 0, tzinfo=UTC))
+    best = new["best_windows"][0]
+    assert best["score"] == 100 and best["from"] == "6 PM" and "watch_out_for" not in best
+    some = _stars(datetime(2026, 12, 8, 21, 0, tzinfo=UTC), cloud=40, days=2)  # (another URL: the cache)
+    assert some["best_windows"][0]["watch_out_for"] == ["some clouds"]
+
+
 @pytest.fixture
 def card(tmp_path):
     settings.set_data_dir(tmp_path)

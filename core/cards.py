@@ -94,7 +94,9 @@ def air_card(r: dict[str, Any]) -> str:
         # the sun is down (or it's a dark winter day): only the peak means anything
         now_uv = f"{uv['index']} now, " if (uv.get("index") or 0) >= 0.5 else ""
         level = str(peak.get("level")).lower()
-        lines.append(f"☀️ UV {now_uv}peaks at {peak['value']} ({level}) around {peak.get('at')}")
+        day, at = _day_and_clock(str(peak.get("at") or ""))   # "around 1 PM", "tomorrow around 12 PM"
+        when = f"{day} around {at}".strip()
+        lines.append(f"☀️ UV {now_uv}peaks at {peak['value']} ({level}) {when}")
     if r.get("pollen"):
         active = ", ".join(f"{k} {v}" for k, v in r["pollen"].items() if v and v != "none")
         lines.append(f"🌼 Pollen: {active or 'none'}")
