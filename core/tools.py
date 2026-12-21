@@ -10,7 +10,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from . import climate, http, insight, places, report, scorecard, settings, travel, visuals, water
+from . import cards, climate, http, insight, places, report, scorecard, settings, travel, visuals, water
 
 logger = logging.getLogger(__name__)
 
@@ -161,20 +161,21 @@ def weather_satellite(args: dict[str, Any]) -> dict[str, Any]:
 
 @safe
 def weather_air(args: dict[str, Any]) -> dict[str, Any]:
-    return climate.air(_place(args), settings.current().clock)
+    return cards.attach(climate.air(_place(args), settings.current().clock), cards.air_card)
 
 
 @safe
 def weather_history(args: dict[str, Any]) -> dict[str, Any]:
     try:
-        return climate.history(_place(args), args.get("date"), args.get("end_date"), _units(args))
+        result = climate.history(_place(args), args.get("date"), args.get("end_date"), _units(args))
     except ValueError as exc:
         raise places.PlaceError(str(exc)) from exc
+    return cards.attach(result, cards.history_card)
 
 
 @safe
 def weather_confidence(args: dict[str, Any]) -> dict[str, Any]:
-    return insight.confidence(_place(args), _units(args), _whole(args, "days", 7))
+    return cards.attach(insight.confidence(_place(args), _units(args), _whole(args, "days", 7)), cards.confidence_card)
 
 
 @safe
@@ -184,14 +185,15 @@ def weather_discussion(args: dict[str, Any]) -> dict[str, Any]:
 
 @safe
 def weather_best_time(args: dict[str, Any]) -> dict[str, Any]:
-    return insight.best_time(_place(args), args.get("activity"), _units(args), settings.current().clock,
-                             _whole(args, "days", 3))
+    result = insight.best_time(_place(args), args.get("activity"), _units(args), settings.current().clock,
+                               _whole(args, "days", 3))
+    return cards.attach(result, cards.best_time_card)
 
 
 @safe
 def weather_scorecard(args: dict[str, Any]) -> dict[str, Any]:
     days = _whole(args, "days", 30)
-    return scorecard.report(places.resolve("home"), _units(args), days)
+    return cards.attach(scorecard.report(places.resolve("home"), _units(args), days), cards.scorecard_card)
 
 
 @safe
@@ -208,12 +210,12 @@ def weather_travel(args: dict[str, Any]) -> dict[str, Any]:
             out["destination"] = travel.arrival(places.resolve(destination), args.get("arrive"), _units(args), s.clock)
     except ValueError as exc:
         raise places.PlaceError(str(exc)) from exc
-    return out
+    return cards.attach(out, cards.travel_card)
 
 
 @safe
 def weather_water(args: dict[str, Any]) -> dict[str, Any]:
-    return water.water(_place(args), _units(args), settings.current().clock)
+    return cards.attach(water.water(_place(args), _units(args), settings.current().clock), cards.water_card)
 
 
 @safe
@@ -224,8 +226,9 @@ def weather_science(args: dict[str, Any]) -> dict[str, Any]:
     if model not in science.MODELS:
         raise places.PlaceError("model must be 'gfs' or 'hrrr'.")
     hours_ahead = _whole(args, "hours_ahead", 0)
-    return science.sounding(_place(args), _units(args), settings.current().clock, model=model,
-                            hours_ahead=hours_ahead, at_peak=_flag(args, "at_peak"))
+    result = science.sounding(_place(args), _units(args), settings.current().clock, model=model,
+                              hours_ahead=hours_ahead, at_peak=_flag(args, "at_peak"))
+    return cards.attach(result, cards.science_card)
 
 
 TOOLS: tuple[tuple[str, Handler], ...] = (

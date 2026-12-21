@@ -1,7 +1,7 @@
 ---
 name: weather
 description: How to answer weather questions with Better Weather — which tool to use, how to send its chat cards and radar/satellite pictures, how to talk about alerts safely, and how to set up warning pushes.
-version: 0.9.10
+version: 0.10.0
 metadata:
   hermes:
     tags: [weather, forecast, alerts, severe-weather, radar, satellite]
@@ -10,11 +10,19 @@ metadata:
 
 # Better Weather
 
-## Send the card
-`weather`, `weather_forecast` and `weather_alerts` return a `card`: a short emoji block made for chat.
-**Send it as-is**, then at most one line of your own (advice, a caveat from `notes`). If the user asked
-something specific ("jacket?"), answer that in one line first, then the card. Don't rewrite it into
-paragraphs or a table, and don't repeat what it says.
+## How an answer looks
+1. **Answer first, in your own voice**: one or two sentences to what was actually asked ("Yes, take the jacket:
+   it drops below freezing by nine"). An active warning is part of that answer.
+2. **Then the `card`, exactly as written**, after a blank line. Almost every tool returns one and it is already
+   formatted for chat. Don't rewrite it, trim it, reorder it, or put it in a table or code block.
+3. **Then only what helps and isn't on the card**: when the snow really starts, what the forecasters are unsure of,
+   what to do about it. Short lines or a few bullets, as many as the question deserves. Never repeat the card's
+   numbers in prose; the reader has just seen them.
+
+Several places or tools: one opening for all of it, then each card with a blank line between. Leave out a card that
+adds nothing to the answer. For a plain "what's the weather", steps 1 and 2 are enough.
+
+On the cards 💧 is humidity, ☔ and ❄️ are the chance of rain and snow, and temperatures read high / low.
 
 ## Which tool
 | The user asks… | Use |
@@ -46,7 +54,8 @@ paragraphs or a table, and don't repeat what it says.
 
 ## Pictures
 - Radar and satellite results have a `media` line like `MEDIA:/…/radar-KDMX-0.gif`. Put that exact
-  line on its own line, not in a code block; the chat shows the picture. Add one line on what it is.
+  line on its own line, not in a code block, with the `caption` under it; the chat shows the picture. Then say in a
+  sentence or two what it shows and which way it's moving.
 - Radar is US-only; satellite covers the US and nearby.
 
 ## Places

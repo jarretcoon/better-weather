@@ -311,18 +311,21 @@ def arrival(place: Place, arrive: str | None, units_: str, clock: str) -> dict[s
         }.items() if v is not None},
         "source": "Open-Meteo hourly forecast",
     }
-    if place.maybe_us:
-        try:
-            fetched = nws.alerts_at(place.lat, place.lon)
-            events = [a["event"] for a in nws.normalize_alerts(fetched.data)]
-            old = report.stale_alerts_note("NWS alerts", fetched)
-            if events or not old:  # an empty list from a saved copy would read as "none there now"
-                result["alerts_there_now"] = events
-            notes = [n for n in (old, iem.LIMITS if iem.is_copy(fetched.data) else None) if n]
-            if notes:
-                result["notes"] = notes
-        except http.FetchError:
-            result["notes"] = ["⚠️ Couldn't check alerts at the destination"]
+    try:
+        found = report.alerts(place, None, clock)   # with their times, and Canada's and Europe's too
+    except http.FetchError:
+        result["notes"] = ["⚠️ Couldn't check alerts at the destination"]
+        return result
+    listed = [{k: a[k] for k in ("event", "starts", "ends", "upcoming", "life_threatening", "level") if a.get(k)}
+              for a in found.get("alerts") or []]
+    for a in listed:
+        if not a.get("upcoming"):
+            a.pop("starts", None)
+    if listed or str(found.get("card")).startswith("✅"):   # an empty list that wasn't really checked is left out
+        result["alerts_there"] = listed
+    notes = [n for n in found.get("notes") or [] if n.startswith("⚠️") or n == iem.LIMITS]
+    if notes:
+        result["notes"] = notes
     return result
 
 

@@ -10,7 +10,7 @@ AI token.
 
 > **Des Moines, IA** · 4:58 AM\
 > 🌙 **28°F** clear · feels 25°\
-> 💨 E 3 mph · 💧 86%\
+> 💨 E 3 mph · 💧 86% humidity\
 > ⏱️ 5 AM 🌙 30° · 7 AM 🌤️ 29° · 9 AM ☁️ 34° · 11 AM ☀️ 42°
 >
 > **Overnight** ☁️ 26° low · Partly Cloudy\
@@ -65,9 +65,10 @@ AI token.
 | `weather_water` | River levels vs flood stage (US), tide times (US coasts) and waves (coasts and big lakes). |
 | `weather_science` | Storm science from a model sounding (GFS or HRRR): CAPE/CIN, ECAPE, shear, helicity, STP/SCP, with a plain reading. |
 
-`weather`, `weather_forecast` and `weather_alerts` also return a `card`: a compact, emoji-formatted
-block (no tables) that reads well in Telegram, the Desktop app and the terminal, and that the agent
-sends as-is. `/weather` replies use the same cards.
+Almost every tool also returns a `card`: a compact, emoji-formatted answer made for chat, with active warnings
+first. The assistant answers your question in its own words, sends the card as it is, and adds only what the
+card doesn't show. 💧 is humidity; ☔ and ❄️ are the chance of rain and snow.
+`/weather` replies use the same cards.
 
 Pictures come back as `MEDIA:/path` lines, which Hermes sends as real images in Telegram and shows
 inline in the Desktop app.

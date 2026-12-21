@@ -153,7 +153,8 @@ def clock(dt: datetime, fmt: str = "12h") -> str:
 
 
 def day_clock(dt: datetime, fmt: str = "12h", ref: datetime | None = None) -> str:
-    """'3 PM', 'Tomorrow 3 PM' or 'Wed 3 PM' relative to *ref* (both in the place's zone)."""
+    """'3 PM', 'tomorrow 3 PM', 'Wed 3 PM', or 'Wed Dec 30 3 PM' when a bare weekday would name another day, relative
+    to *ref* (both in the place's zone)."""
     base = clock(dt, fmt)
     if ref is None:
         return base
@@ -164,6 +165,8 @@ def day_clock(dt: datetime, fmt: str = "12h", ref: datetime | None = None) -> st
         return f"tomorrow {base}"
     if delta_days == -1:
         return f"yesterday {base}"
+    if delta_days >= 7 or delta_days <= -2:
+        return f"{dt:%a} {dt:%b} {dt.day} {base}"
     return f"{dt.strftime('%a')} {base}"
 
 

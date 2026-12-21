@@ -1,15 +1,21 @@
 """Chat-ready weather cards: short lines, emoji, **bold** labels, no tables.
 
-Built for Telegram's standard formatting (bold, italics and emoji survive; tables get flattened) and
-reads just as well in the Desktop app and terminal. The agent is told to send these as-is."""
+Built for Telegram (standard and rich messages both keep single line breaks, bold and emoji; tables get
+flattened in standard ones) and reads just as well in the Desktop app and terminal. The agent is told to
+send these as-is. This module has the everyday cards (now, forecast, alerts); cards.py has the rest.
+
+One look for all of them: "**Place** · what this is" first, warnings right under it, then the numbers. 💧 is
+humidity, ☔ and ❄️ are the chance of rain and snow."""
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 _RULES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     # (words in the description, day icon, night icon) — first match wins, most severe first
     (("tornado",), "🌪️", "🌪️"),
+    (("freezing fog",), "🌫️", "🌫️"),
     (("thunder", "t-storm", "tstorm"), "⛈️", "⛈️"),
     (("freezing", "sleet", "ice", "wintry"), "🧊", "🧊"),
     (("snow", "flurr", "blizzard"), "🌨️", "🌨️"),
@@ -41,12 +47,43 @@ def _num_temp(text: Any) -> str:
     return s[:-1] if s.endswith(("°F", "°C")) else s
 
 
-def _chance(pct: Any) -> str:
+_SNOWY = ("snow", "flurr", "blizzard", "sleet", "wintry")
+
+
+def _falls(sky: Any) -> str:
+    """The emoji for a chance: ❄️ when snow is what's coming (first, when rain is named too), else ☔."""
+    lowered = str(sky or "").lower()
+    snow = min((lowered.find(w) for w in _SNOWY if w in lowered), default=-1)
+    rain = min((lowered.find(w) for w in ("rain", "shower", "drizzle", "storm") if w in lowered), default=-1)
+    return "❄️" if snow >= 0 and (rain < 0 or snow < rain) else "☔"
+
+
+def _chance(pct: Any, sky: Any = None) -> str:
     try:
         value = round(float(pct))
     except (TypeError, ValueError):
         return ""
-    return f" · 💧{value}%" if value >= 20 else ""
+    return f" · {_falls(sky)} {value}%" if value >= 20 else ""
+
+
+def words(sky: Any) -> str:
+    """The NWS's Title Case as a person writes it: 'Chance Rain then Mostly Cloudy' -> 'Chance rain, then mostly
+    cloudy'."""
+    text = " ".join(str(sky or "").split())
+    if not text:
+        return "–"
+    lowered = text.lower().replace(" then ", ", then ").replace("t-storm", "T-storm")
+    return lowered[0].upper() + lowered[1:]
+
+
+def _days_once(labels: list[Any]) -> list[str]:
+    """Clock labels in a row, each day named only where it starts: '11 PM', 'tomorrow 1 AM', '3 AM', '5 AM'."""
+    out, last = [], ""
+    for label in labels:
+        day, at = _day_and_clock(str(label or ""))
+        out.append(at if day == last else str(label or ""))
+        last = day
+    return out
 
 
 def _day_and_clock(text: str) -> tuple[str, str]:
@@ -69,11 +106,33 @@ def _when(a: dict[str, Any]) -> str:
     return f" from {start} to {end_clock if start_day and start_day == end_day else end}"
 
 
-def _alert_lines(alerts: list[dict[str, Any]]) -> list[str]:
+_WHAT = re.compile(r"(?:\* ?WHAT|\bHAZARD)\.\.\.(.+?)(?=\n\s*\n|\s\* ?[A-Z]{4,}|\n ?[A-Z]{4,}\.\.\.|$)", re.S)
+_IMPACT = re.compile(r"\* ?IMPACTS?\.\.\.(.+?)(?=\n\s*\n|\n\* |$)", re.S)
+
+
+def _sentences(text: str, limit: int) -> str:
+    """*text* on one line, cut after a whole sentence when one ends within *limit*."""
+    flat = " ".join(text.split())
+    if len(flat) <= limit:
+        return flat
+    ends = [m.end() for m in re.finditer(r"[.!?](?= )", flat) if m.end() <= limit]
+    return flat[:ends[-1]] if ends else _flat(flat, limit)
+
+
+def expected(description: Any, limit: int = 200) -> str | None:
+    """What an NWS alert says to expect, from the WHAT (or a storm warning's HAZARD) part of its text: 'Heavy snow
+    expected. Total snow accumulations between 3 and 6 inches.' None when its text has no such part."""
+    m = _WHAT.search(str(description or ""))
+    return _sentences(m.group(1), limit) if m else None
+
+
+def _alert_lines(alerts: list[dict[str, Any]], what: bool = True) -> list[str]:
     lines = []
-    for a in alerts[:4]:
+    for i, a in enumerate(alerts[:4]):
         mark = "🚨" if a.get("life_threatening") else "⚠️"
         lines.append(f"{mark} **{a.get('event')}**{_when(a)}")
+        if what and i < 2 and a.get("what"):
+            lines.append(f"   {a['what']}")
     if len(alerts) > 4:
         lines.append(f"…and {len(alerts) - 4} more")
     return lines
@@ -83,7 +142,9 @@ def now_card(r: dict[str, Any]) -> str:
     c = r.get("current") or {}
     is_night = r.get("_daylight") is False
     head = f"**{r['place']['name']}** · {r.get('as_of', '')}"
-    lines = [head]
+    alerts = r.get("alerts") or []
+    # an active warning is the first thing to read, not something under the forecast
+    lines = [head, *_alert_lines(alerts), ""] if alerts else [head]
     if c:
         temp = c.get("temp") or "–"
         feels = c.get("feels_like")
@@ -96,15 +157,15 @@ def now_card(r: dict[str, Any]) -> str:
         if c.get("wind"):
             bits.append(f"💨 {c['wind']}")
         if c.get("humidity_pct") is not None:
-            bits.append(f"💧 {c['humidity_pct']}%")
+            bits.append(f"💧 {c['humidity_pct']}% humidity")
         if bits:
             lines.append(" · ".join(bits))
     hours = (r.get("_next_hours") or [])[1::2][:4]
     if hours:
         lines.append("⏱️ " + " · ".join(
-            f"{h.get('time')} {icon(h.get('sky'), h.get('_day', True))} {_deg(h.get('temp'))}"
-            + (f" 💧{round(h['precip_chance_pct'])}%" if (h.get("precip_chance_pct") or 0) >= 20 else "")
-            for h in hours))
+            f"{at} {icon(h.get('sky'), h.get('_day', True))} {_deg(h.get('temp'))}"
+            + _chance(h.get("precip_chance_pct"), h.get("sky")).replace(" · ", " ")
+            for at, h in zip(_days_once([h.get("time") for h in hours]), hours, strict=True)))
     periods = (r.get("forecast") or [])[:2]
     if periods:
         lines.append("")
@@ -112,15 +173,16 @@ def now_card(r: dict[str, Any]) -> str:
             if "name" in p:
                 day = p.get("high_or_low") == "high"
                 lines.append(f"**{p['name']}** {icon(p.get('sky'), day)} {_deg(p.get('temp'))} "
-                             f"{'high' if day else 'low'} · {p.get('sky')}{_chance(p.get('precip_chance_pct'))}")
+                             f"{'high' if day else 'low'} · {words(p.get('sky'))}"
+                             f"{_chance(p.get('precip_chance_pct'), p.get('sky'))}")
+                lines.extend(_extra_line(_extras(p)))
             else:
                 lines.append(f"**{p.get('day')}** {icon(p.get('sky'))} {_deg(p.get('high'))} / {_deg(p.get('low'))} · "
-                             f"{p.get('sky')}{_chance(p.get('precip_chance_pct'))}")
-    alerts = r.get("alerts") or []
+                             f"{words(p.get('sky'))}{_chance(p.get('precip_chance_pct'), p.get('sky'))}")
     warnings = [n for n in r.get("notes") or [] if n.startswith("⚠️")]
     lines.append("")
     if alerts:
-        lines.extend(_alert_lines(alerts))
+        pass   # already at the top
     elif r.get("_alerts_checked", True):
         lines.append("✅ No alerts")
     elif not warnings:
@@ -133,7 +195,7 @@ def now_card(r: dict[str, Any]) -> str:
         sun = r.get("_sun") or r.get("sun") or {}
         if sun.get("sunrise") and sun.get("sunset"):
             lines.append(f"🌅 Sunrise {sun['sunrise']} · 🌇 Sunset {sun['sunset']}")
-    return "\n".join(lines).strip()
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 def _moon_label(moon: dict[str, Any]) -> str:
@@ -168,25 +230,67 @@ def sky_lines(sky: dict[str, Any]) -> list[str]:
     return lines
 
 
+_SNOW = re.compile(r"[Nn]ew snow accumulation of (.+?) possible")
+_ICE = re.compile(r"[Nn]ew ice accumulation of (.+?) possible")
+_RAIN = re.compile(r"[Nn]ew rainfall amounts (?:of )?(.+?) possible")
+_GUST = re.compile(r"gusts as high as (\d+) (mph|km/h)")
+GUSTY = {"mph": 35, "km/h": 55}
+
+
+def _extras(p: dict[str, Any]) -> list[str]:
+    """What the NWS's sentence for a period adds that people plan around: how much snow or ice, soaking rain, strong
+    gusts. Traces and ordinary breezes are left out."""
+    text = str(p.get("detail") or "")
+    out = []
+    snow, ice, rain, gust = (rx.search(text) for rx in (_SNOW, _ICE, _RAIN, _GUST))
+    if snow and "half" not in snow.group(1):
+        out.append(f"❄️ {snow.group(1).replace('less than one', 'under 1')} of snow")
+    if ice:
+        out.append(f"🧊 {ice.group(1)} of ice")
+    if rain and not re.search(r"less than|(?:tenth|quarter|half|quarters)s? of an inch$|half an inch$", rain.group(1)):
+        out.append(f"☔ {rain.group(1)} of rain")
+    if gust and int(gust.group(1)) >= GUSTY[gust.group(2)]:
+        out.append(f"💨 gusts to {gust.group(1)} {gust.group(2)}")
+    return out
+
+
+def _extra_line(extras: list[str]) -> list[str]:
+    return ["   " + " · ".join(extras)] if extras else []
+
+
 def _daily_from_periods(periods: list[dict[str, Any]]) -> list[str]:
-    """Pair NWS day/night periods into one line per day: 'Mon 🌤️ 54° / 35° · Mostly Sunny'."""
+    """Pair NWS day/night periods into one entry per day: 'Mon 🌤️ 54° / 35° · Mostly sunny', a line under it for
+    snow amounts and strong gusts, and one for the night when that is when the weather comes."""
     lines: list[str] = []
     i = 0
     while i < len(periods):
         p = periods[i]
         is_day = p.get("high_or_low") == "high"
         if not is_day:  # a leading night ("Tonight", "Overnight")
-            lines.append(f"**{p['name']}** {icon(p.get('sky'), False)} low {_deg(p.get('temp'))} · {p.get('sky')}"
-                         f"{_chance(p.get('precip_chance_pct'))}")
+            lines.append(f"**{p['name']}** {icon(p.get('sky'), False)} low {_deg(p.get('temp'))} · "
+                         f"{words(p.get('sky'))}{_chance(p.get('precip_chance_pct'), p.get('sky'))}")
+            lines.extend(_extra_line(_extras(p)))
             i += 1
             continue
         night = periods[i + 1] if i + 1 < len(periods) and periods[i + 1].get("high_or_low") == "low" else None
         name = str(p.get("name") or "")
         short = name if name in {"Today", "This Afternoon"} else (p.get("_dow") or name[:3])
-        pop = max((q.get("precip_chance_pct") or 0) for q in (p, night) if q)
+        day_pop = p.get("precip_chance_pct") or 0
+        night_pop = (night or {}).get("precip_chance_pct") or 0
+        night_extras = _extras(night) if night else []
+        # rain or snow that waits for the night gets its own line: "Tue: mostly sunny · 100%" says it of the day
+        own_night = night is not None and bool(night_extras or (night_pop >= 30 and night_pop - day_pop >= 20))
         # a day without its night (the last one, when the list began with "Tonight"): its high alone, no "/ –"
         temps = f"{_deg(p.get('temp'))} / {_deg(night.get('temp'))}" if night else f"{_deg(p.get('temp'))} high"
-        lines.append(f"**{short}** {icon(p.get('sky'))} {temps} · {p.get('sky')}{_chance(pop)}")
+        if own_night or night_pop <= day_pop or night is None:
+            chance = _chance(day_pop, p.get("sky"))
+        else:
+            chance = _chance(night_pop, night.get("sky"))
+        lines.append(f"**{short}** {icon(p.get('sky'))} {temps} · {words(p.get('sky'))}{chance}")
+        lines.extend(_extra_line(_extras(p)))
+        if own_night and night is not None:
+            tail = "".join(f" · {e}" for e in night_extras)
+            lines.append(f"   🌙 Night: {words(night.get('sky')).lower()}{_chance(night_pop, night.get('sky'))}{tail}")
         i += 2 if night else 1
     return lines
 
@@ -200,27 +304,36 @@ def _unit_tag(r: dict[str, Any]) -> str:
 def forecast_card(r: dict[str, Any]) -> str:
     name = r["place"]["name"]
     tag = _unit_tag(r)
+    alerts = _alert_lines(r.get("alerts") or [], what=False)
+    warnings = [n for n in r.get("notes") or [] if n.startswith("⚠️")]
     if r.get("hours"):
         rows = r["hours"]
         # every row from first to last, so the rows span the hours the header names (18 lines at most)
         stride = 1 if len(rows) <= 12 else 2 if len(rows) <= 24 else 3 if len(rows) <= 54 else 4
-        lines = [f"**{name}** · next {len(rows)} hours{tag}"]
+        lines = [f"**{name}** · next {len(rows)} hours{tag}", *alerts, *([""] if alerts else [])]
+        last_day, last_sky = "", None
         for h in rows[::stride]:
-            day = h["_day"] if isinstance(h.get("_day"), bool) else _daytime(h.get("time"))
-            lines.append(f"{h.get('time')} {icon(h.get('sky'), day)} {_deg(h.get('temp'))}"
-                         f"{_chance(h.get('precip_chance_pct'))}")
-        lines.extend(n for n in r.get("notes") or [] if n.startswith("⚠️"))
-        return "\n".join(lines)
-    lines = [f"**{name}** · forecast{tag}"]
+            up = h["_day"] if isinstance(h.get("_day"), bool) else _daytime(h.get("time"))
+            day, at = _day_and_clock(str(h.get("time") or ""))
+            if day != last_day:
+                lines += ["", f"**{day[:1].upper()}{day[1:]}**"]
+                last_day = day
+            sky = words(h.get("sky"))
+            lines.append(f"{at} {icon(h.get('sky'), up)} {_deg(h.get('temp'))}"
+                         + (f" · {sky}" if sky != last_sky and sky != "–" else "")   # said once, until it changes
+                         + _chance(h.get("precip_chance_pct"), h.get("sky")))
+            last_sky = sky
+        return "\n".join([*lines, *warnings])
+    lines = [f"**{name}** · forecast{tag}", *alerts, *([""] if alerts else [])]
     if r.get("periods"):
         lines.extend(_daily_from_periods(r["periods"]))
     for d in (r.get("days") or []) + (r.get("extended_days") or []):
-        snow = f" · 🌨️ {d['snow']}" if d.get("snow") else ""
+        chance = _chance(d.get("precip_chance_pct"), d.get("sky"))
+        snow = "" if not d.get("snow") else f", {d['snow']}" if "❄️" in chance else f" · ❄️ {d['snow']}"
         lines.append(f"**{str(d.get('day'))[:3]} {str(d.get('day'))[-2:].strip()}** {icon(d.get('sky'))} "
-                     f"{_deg(d.get('high'))} / {_deg(d.get('low'))} · {d.get('sky')}"
-                     f"{_chance(d.get('precip_chance_pct'))}{snow}")
-    lines.extend(n for n in r.get("notes") or [] if n.startswith("⚠️"))
-    return "\n".join(lines)
+                     f"{_deg(d.get('high'))} / {_deg(d.get('low'))} · {words(d.get('sky'))}"
+                     f"{chance}{snow}")
+    return "\n".join([*lines, *warnings])
 
 
 def _daytime(label: Any) -> bool:
@@ -254,14 +367,20 @@ def alerts_card(r: dict[str, Any]) -> str:
     if not alerts:
         if r.get("_exact", True):
             return "\n".join([f"✅ No active alerts for {where}", *warnings])
-        return "\n".join([f"**Alerts · {where}**", *(warnings or ["⚠️ Alerts weren't checked here"]), *elsewhere])
-    lines = [f"**Alerts · {where}**"]
+        return "\n".join([f"**{where}** · alerts", *(warnings or ["⚠️ Alerts weren't checked here"]), *elsewhere])
+    lines = [f"**{where}** · alerts"]
     statewide = r.get("place") is None  # a list for a whole state: say where each one is
     for a in alerts[:5]:
         mark = "🚨" if a.get("life_threatening") else "⚠️"
         lines.append(f"{mark} **{a['event']}**{_when(a)}")
-        if a.get("headline") and str(a["headline"]).strip().lower() != str(a.get("event")).strip().lower():
-            lines.append(f"   {a['headline']}")
+        what = expected(a.get("description"), 280)
+        if what:
+            lines.append(f"   {what}")
+            impact = _IMPACT.search(str(a.get("description") or ""))
+            if impact and len(alerts) <= 3 and not a.get("life_threatening"):
+                lines.append(f"   Impacts: {_sentences(impact.group(1), 180)}")
+        elif headline := calm_headline(a):
+            lines.append(f"   {headline}")
         if statewide and a.get("area"):
             lines.append(f"   📍 {_areas(a['area'])}")
         if a.get("life_threatening") and a.get("instruction"):
@@ -271,6 +390,14 @@ def alerts_card(r: dict[str, Any]) -> str:
     lines.extend(warnings)
     lines.extend(elsewhere)
     return "\n".join(lines)
+
+
+def calm_headline(a: dict[str, Any]) -> str | None:
+    """The alert's own headline when it says more than its name and times, without the NWS's capitals."""
+    text = " ".join(str(a.get("headline") or "").split())
+    if not text or text.lower().startswith(str(a.get("event") or "").strip().lower()):
+        return None
+    return text.capitalize() if text.isupper() else text
 
 
 def _elsewhere(warnings: list[dict[str, Any]], groups: int = 5) -> list[str]:
@@ -309,8 +436,9 @@ def _flat(text: Any, limit: int) -> str:
     return flat if len(flat) <= limit else flat[:limit].rsplit(" ", 1)[0] + "…"
 
 
-REPLY_HINT = ("Send `card` to the user exactly as written; it is already formatted for chat. "
-              "Add at most one short line of your own.")
+REPLY_HINT = ("Open with one or two sentences in your own voice that answer what was asked. Then a blank line and "
+              "`card` exactly as written: it is already formatted for chat. After it, add only what the user would "
+              "want and the card doesn't show; never repeat its numbers.")
 
 
 def card_first(result: dict[str, Any], card: str) -> dict[str, Any]:

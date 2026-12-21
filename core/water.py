@@ -114,13 +114,18 @@ def tides(place: Place, clock: str) -> dict[str, Any] | None:
 def waves(place: Place, units_: str) -> dict[str, Any] | None:
     data = http.get_json(MARINE, {"latitude": round(place.lat, 2), "longitude": round(place.lon, 2),
                                   "current": "wave_height,wave_direction,wave_period",
-                                  "hourly": "wave_height", "forecast_days": 2, "timezone": "auto"},
+                                  "hourly": "wave_height", "forecast_days": 3, "timezone": "auto"},
                          ttl=60 * 60, max_stale=6 * 3600).data or {}
     cur = data.get("current") or {}
     height = units.num(cur.get("wave_height"))
     if height is None:
         return None  # inland: the marine model has no water here
-    peak = max((units.num(v) or 0 for v in (data.get("hourly") or {}).get("wave_height") or []), default=height)
+    tz = units.zone(data.get("timezone"), data.get("utc_offset_seconds"))
+    now = now_utc()
+    hourly = data.get("hourly") or {}
+    ahead = [units.num(v) or 0 for t, v in zip(hourly.get("time") or [], hourly.get("wave_height") or [], strict=False)
+             if (dt := units.parse_time(t)) is not None and now <= units.in_zone(dt, tz) <= now + timedelta(hours=48)]
+    peak = max([height, *ahead])   # from now on: this morning's waves aren't the next 48 hours
 
     def show(m: float) -> str:
         return f"{m:.1f} m" if units_ == "metric" else f"{m * 3.281:.1f} ft"

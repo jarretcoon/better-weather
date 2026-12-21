@@ -143,12 +143,16 @@ def test_cancel_or_upgrade_notices_are_not_news_and_the_old_alert_ends_after_two
     assert message == "✅ Tornado Watch for Des Moines, IA has ended or expired." and state["sent"] == {}
 
 
-def test_an_expiry_notice_ends_the_alert_right_away():
-    """EXP notices are "Update"/"Alert" messages in the live feed, so they do come through."""
+def test_an_expiry_notice_ends_the_alert_only_once_its_time_is_up():
+    """EXP notices are "Update"/"Alert" messages in the live feed, so they do come through, 10-25 minutes early:
+    "✅ Gale Warning has expired" went out at 3:51 PM for one in effect until 4 (2026-12-21)."""
     http.set_transport_for_tests(_serve([_feature("w1", "Winter Storm Warning", phen="WS", etn="0004")]))
     _, state = watch.check(CONFIG, {})
     http.set_transport_for_tests(_serve([_feature("w2", "Winter Storm Warning", phen="WS", etn="0004",
                                                   vtec_action="EXP", msg="Update", refs=["w1"])]))
+    message, state = watch.check(CONFIG, state)
+    assert message == "" and state["sent"], "still on until 3:45 PM"
+    clock.freeze_for_tests(datetime.fromisoformat("2026-11-15T15:46:00-06:00"))
     message, state = watch.check(CONFIG, state)
     assert message == "✅ Winter Storm Warning for Des Moines, IA has expired." and state["sent"] == {}
 
@@ -234,10 +238,10 @@ def test_push_text_is_not_hard_wrapped():
     params["NWSheadline"] = ["FLOOD WATCH IN EFFECT FROM LATE WEDNESDAY NIGHT\nTHROUGH THURSDAY AFTERNOON"]
     http.set_transport_for_tests(_serve([flood]))
     lines = watch.check(CONFIG, {})[0].splitlines()
-    assert lines[1] == "FLOOD WATCH IN EFFECT FROM LATE WEDNESDAY NIGHT THROUGH THURSDAY AFTERNOON"
-    assert lines[2].startswith("Monitor later forecasts and be alert for possible Flood Warnings. Those living")
-    assert lines[2].endswith("…") and len(lines[2]) <= watch.INSTRUCTION_CHARS + 1 and not lines[2].endswith(" …")
-    assert lines[3] == "— National Weather Service"
+    # the shouted headline only repeats the name and times of the line above it: left out
+    assert lines[1].startswith("Monitor later forecasts and be alert for possible Flood Warnings. Those living")
+    assert lines[1].endswith("…") and len(lines[1]) <= watch.INSTRUCTION_CHARS + 1 and not lines[1].endswith(" …")
+    assert lines[2] == "— National Weather Service"
 
 
 def test_missing_settings_are_reported_once_a_day(tmp_path):

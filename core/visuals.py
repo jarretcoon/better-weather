@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import http, images, units
+from . import cards, http, images, units
 from .places import Place
 from .sources import nws
 from .sources import radar as radar_src
 from .sources import satellite as sat_src
 
 SHOW_HINT = ("To show the picture, put the `media` line on its own line in your reply exactly as given "
-             "(MEDIA:/path, not in a code block). The chat then displays it as an image.")
+             "(MEDIA:/path, not in a code block), with `caption` under it, then say what it shows. The chat "
+             "displays it as an image.")
 
 
 def _picture(img: images.Image, label: str, tz_name: str | None, clock: str) -> dict[str, Any]:
@@ -60,6 +61,7 @@ def radar(place: Place, *, view: str = "local", loop: bool = False, clock: str =
                 " (a still image, no loop)" if loop and not out["animated"] else ""))
         if notes:
             out["notes"] = notes
+        out["caption"] = cards.caption(out)
         out["how_to_show"] = SHOW_HINT
         return out
     raise http.FetchError(attempts[0][0], "; ".join(errors) or "no radar picture available")
@@ -97,6 +99,7 @@ def satellite(place: Place, *, kind: str = "geocolor", loop: bool = False, clock
                 notes.append("First choice unavailable; showing a backup picture")
             if notes:
                 out["notes"] = notes
+            out["caption"] = cards.caption(out)
             out["how_to_show"] = SHOW_HINT
             return out
     raise http.FetchError(attempts[0][0], "; ".join(errors) or "no satellite picture available")

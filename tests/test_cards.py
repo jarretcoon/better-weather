@@ -254,7 +254,7 @@ def test_the_alerts_card_lists_orange_and_red_elsewhere_compactly(home):
     berlin = places.Place("Berlin, State of Berlin, DE", 52.52, 13.41, country="DE", timezone="Europe/Berlin")
     r = report.alerts(berlin, None, "12h")
     assert r["card"].splitlines() == [
-        "**Alerts · Berlin, State of Berlin, DE**",
+        "**Berlin, State of Berlin, DE** · alerts",
         "⚠️ **Gale-force gusts** from 1 PM to tomorrow 1 AM",
         "⚠️ Germany lists warnings by area name: only ones naming Berlin or its area are shown "
         "(3 orange/red elsewhere)",
@@ -359,10 +359,13 @@ def test_interactive_fetches_try_twice_with_shorter_timeouts():
 def test_the_72_hour_card_reaches_the_third_day(home):
     r = call("weather_forecast", hourly=True, hours=72)
     lines = r["card"].splitlines()
-    assert lines[0] == "**Des Moines, IA** · next 72 hours" and len(lines) == 19  # every 4th hour
-    assert lines[-1].startswith(r["hours"][68]["time"] + " ")  # 68 h out, not 45
+    assert lines[0] == "**Des Moines, IA** · next 72 hours"   # every 4th hour, each day named once
+    day, at = r["hours"][68]["time"].split(" ", 1)
+    assert lines[-1].startswith(at + " ") and f"**{day.capitalize()}**" in lines  # 68 h out, not 45
+    assert "tomorrow" not in r["card"] and lines.count("**Tomorrow**") == 1
     for hours, rows in ((12, 12), (24, 12), (48, 16), (54, 18)):
-        assert len(call("weather_forecast", hourly=True, hours=hours)["card"].splitlines()) == rows + 1
+        shown = call("weather_forecast", hourly=True, hours=hours)["card"].splitlines()
+        assert len([line for line in shown[1:] if line and not line.startswith("**")]) == rows
 
 
 # --- 9: a statewide list says where each alert is -------------------------------------------------------------
@@ -375,8 +378,8 @@ def test_statewide_alerts_say_where(home):
         _nws_alert("Winter Storm Warning", "2026-11-15T01:00:00-06:00", "2026-11-17T04:00:00-06:00", "w2", "Mono")]}
     serve({"api.weather.gov/alerts/active?area=IA&status=actual": storms, DSM_ALERTS: storms})
     card = call("weather_alerts", state="IA")["card"].splitlines()
-    assert card[3] == "   📍 West Slope Northern Sierra Nevada; Western Plumas County/Lassen Park +2"
-    assert card[6] == "   📍 Mono"
+    assert card[2] == "   📍 West Slope Northern Sierra Nevada; Western Plumas County/Lassen Park +2"
+    assert card[4] == "   📍 Mono"
     here = call("weather_alerts")["card"]
     assert "Winter Storm Warning" in here and "📍" not in here  # one place: no area line
 
