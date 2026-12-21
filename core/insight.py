@@ -7,7 +7,7 @@ from datetime import timedelta
 from statistics import median
 from typing import Any
 
-from . import http, units
+from . import astro, http, units
 from .clock import now_utc
 from .places import Place
 from .sources import nws, openmeteo
@@ -220,12 +220,23 @@ def _score(hour: dict[str, Any], rule: dict[str, Any]) -> tuple[int, list[str]]:
         why.append("muggy")
     if rule.get("max_cloud") is not None and (units.num(hour.get("cloud_cover")) or 0) > rule["max_cloud"]:
         score -= min(80, ((units.num(hour.get("cloud_cover")) or 0) - rule["max_cloud"]) * 1.5)
-        why.append("cloudy")
+        why.append("cloudy" if (units.num(hour.get("cloud_cover")) or 0) > 60 else "some clouds")
     uv = units.num(hour.get("uv_index")) or 0
     if uv >= 8 and rule["light"] == "day":
         score -= 10
         why.append("strong sun")
     return max(0, round(score)), why
+
+
+DARK_SUN_ALTITUDE = -12  # nautical dusk: from here on the sky is dark enough for more than the brightest stars
+
+
+def _moonlight(t: float, place: Place) -> tuple[float, str | None]:
+    """(points off, what to say) for the moon in the sky: from a half moon up it hides all but the bright stars."""
+    lit = astro.moon_phase_at(t)[1]
+    if lit < 0.35 or astro.moon_above_horizon(t, place.lat, place.lon) <= 0:
+        return 0, None
+    return 15 + (lit - 0.35) * 40, f"{'bright ' if lit >= 0.6 else ''}moon in the sky"
 
 
 def best_time(place: Place, activity: Any, units_: str, clock: str, days: int = 3) -> dict[str, Any]:
@@ -256,7 +267,14 @@ def best_time(place: Place, activity: Any, units_: str, clock: str, days: int = 
         is_day = bool(units.num(row.get("is_day")))
         if (rule["light"] == "day" and not is_day) or (rule["light"] == "night" and is_day):
             continue
+        at = row["dt"].timestamp()
+        if rule["light"] == "night" and astro.sun_altitude(at, place.lat, place.lon) > DARK_SUN_ALTITUDE:
+            continue   # after sunset, but not dark yet
         score, why = _score(row, rule)
+        if rule["light"] == "night":
+            off, moon = _moonlight(at, place)
+            score = max(0, round(score - off))
+            why += [moon] if moon else []
         if rule.get("prefer_hours") and not (rule["prefer_hours"][0] <= row["dt"].hour < rule["prefer_hours"][1]):
             score -= 15
         if rule.get("dry_before_h"):
