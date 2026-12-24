@@ -42,11 +42,33 @@ CA_PROVINCES = {
     "NL": "Newfoundland and Labrador", "NS": "Nova Scotia", "NT": "Northwest Territories", "NU": "Nunavut",
     "ON": "Ontario", "PE": "Prince Edward Island", "QC": "Quebec", "SK": "Saskatchewan", "YT": "Yukon",
 }
+# what people call a country when it isn't the place search's own name for it (dots and accents dropped: "U.S.A.").
+# Without it "Istanbul, Turkey" said "No exact match" of the right Istanbul.
 _COUNTRY_ALIASES = {
-    "usa": "US", "us": "US", "u.s.": "US", "u.s.a.": "US", "united states": "US", "america": "US",
-    "uk": "GB", "u.k.": "GB", "england": "GB", "scotland": "GB", "wales": "GB", "britain": "GB",
-    "great britain": "GB", "united kingdom": "GB",
+    "usa": "US", "us": "US", "united states": "US", "united states of america": "US", "america": "US",
+    "uk": "GB", "england": "GB", "scotland": "GB", "wales": "GB", "britain": "GB", "great britain": "GB",
+    "united kingdom": "GB", "turkey": "TR", "turkiye": "TR", "czech republic": "CZ", "czechia": "CZ", "korea": "KR",
+    "south korea": "KR", "holland": "NL", "the netherlands": "NL", "uae": "AE", "emirates": "AE", "cape verde": "CV",
+    "swaziland": "SZ", "macedonia": "MK", "burma": "MM", "drc": "CD", "dr congo": "CD", "viet nam": "VN", "ksa": "SA",
+    "deutschland": "DE", "osterreich": "AT", "schweiz": "CH", "suisse": "CH", "italia": "IT", "nederland": "NL",
+    "norge": "NO", "sverige": "SE", "danmark": "DK", "suomi": "FI", "polska": "PL",
+    # and in Spanish, which the website also speaks
+    "estados unidos": "US", "eeuu": "US", "ee uu": "US", "reino unido": "GB", "inglaterra": "GB", "escocia": "GB",
+    "espana": "ES", "francia": "FR", "alemania": "DE", "japon": "JP", "brasil": "BR", "suiza": "CH", "grecia": "GR",
+    "paises bajos": "NL", "irlanda": "IE", "noruega": "NO", "suecia": "SE", "dinamarca": "DK", "polonia": "PL",
+    "belgica": "BE", "turquia": "TR", "egipto": "EG", "marruecos": "MA", "corea del sur": "KR", "canada": "CA",
 }
+# the language of each country whose cities have another name in English: the search only knows "Roma", "Wien",
+# "Lisboa" and "Göteborg" when it is asked in it
+_LANGUAGES = {
+    "austria": ("AT", "de"), "belgium": ("BE", "nl"), "brazil": ("BR", "pt"), "czechia": ("CZ", "cs"),
+    "denmark": ("DK", "da"), "finland": ("FI", "fi"), "france": ("FR", "fr"), "germany": ("DE", "de"),
+    "greece": ("GR", "el"), "hungary": ("HU", "hu"), "italy": ("IT", "it"), "mexico": ("MX", "es"),
+    "netherlands": ("NL", "nl"), "norway": ("NO", "no"), "poland": ("PL", "pl"), "portugal": ("PT", "pt"),
+    "romania": ("RO", "ro"), "spain": ("ES", "es"), "sweden": ("SE", "sv"), "switzerland": ("CH", "de"),
+    "turkiye": ("TR", "tr"),
+}
+_AU_STATES = {"nsw": "new south wales", "qld": "queensland", "vic": "victoria", "tas": "tasmania"}
 _HOME_WORDS = {"", "home", "here", "my house", "my place", "house", "local", "my area", "me"}
 _COORDS = re.compile(r"^\s*(-?\d{1,2}(?:\.\d+)?)\s*[, ]\s*(-?\d{1,3}(?:\.\d+)?)\s*$")
 _ZIP = re.compile(r"^\d{5}(?:-\d{4})?$")
@@ -65,7 +87,11 @@ _ALIASES = {"la": "Los Angeles, CA", "nyc": "New York, NY", "sf": "San Francisco
             "yosemite": "Yosemite Valley, CA", "tahoe": "South Lake Tahoe, CA", "lake tahoe": "South Lake Tahoe, CA",
             "goa": "Panjim, India",
             "kiev": "Kyiv, Ukraine", "bombay": "Mumbai, India", "bangalore": "Bengaluru, India",
-            "calcutta": "Kolkata, India", "saigon": "Ho Chi Minh City, Vietnam", "peking": "Beijing, China"}
+            "calcutta": "Kolkata, India", "saigon": "Ho Chi Minh City, Vietnam", "peking": "Beijing, China",
+            "rangoon": "Yangon, Myanmar", "kharkov": "Kharkiv, Ukraine", "lvov": "Lviv, Ukraine",
+            "cuzco": "Cusco, Peru"}
+# old names that are also a town's own name (Madras, OR; Canton, OH): only with the country after them
+_OLD_NAMES = {"madras": "Chennai, India", "canton": "Guangzhou, China"}
 # a well-known place in each state, for "Which place in Iowa? Try 'Des Moines, IA'"
 _STATE_EXAMPLES = {
     "AL": "Birmingham", "AK": "Anchorage", "AZ": "Phoenix", "AR": "Little Rock", "CA": "Los Angeles",
@@ -181,20 +207,54 @@ def _same_name(a: Any, b: Any) -> bool:
     return canon(a) == canon(b)
 
 
+def _shorthand(result: dict[str, Any], q: str) -> bool | None:
+    """Whether the result is where a shorthand says ("IA", "ON", "NSW", "UK", "Turkey"); None when *q* isn't one."""
+    code = _state_code(q)
+    if code:
+        return _in_state(result, code)
+    country = str(result.get("country_code") or "").upper()
+    admin1 = str(result.get("admin1") or "").lower()
+    if len(q) == 2 and q.upper() in CA_PROVINCES:
+        return country == "CA" and admin1 == CA_PROVINCES[q.upper()].lower()
+    if q in _AU_STATES:
+        return country == "AU" and admin1 == _AU_STATES[q]
+    name = _folded(q.replace(".", ""))
+    if name == "china" and country in ("HK", "MO"):
+        return True
+    known = _COUNTRY_ALIASES.get(name)
+    if known:
+        return country == known or (known == "US" and country in _TERRITORIES)   # "San Juan, Puerto Rico, USA"
+    return None
+
+
+def _nickname(name: str, qualifiers: list[str]) -> Place | None:
+    """'Kiev, Ukraine', 'LA, CA', 'Bombay, Maharashtra, India': a name from _ALIASES with where it is after it. When
+    that is somewhere else ("Goa, Philippines"), it's the place by that very name, and None."""
+    key = _alias_key(name)
+    known = _ALIASES.get(key) or _OLD_NAMES.get(key)
+    if not known or not qualifiers:
+        return None
+    town, _, region = known.partition(", ")
+    for r in _geocode(town):
+        if _town(r) and all(_matches(r, q) for q in (region, *qualifiers)):
+            return _from_result(r, "search")
+    return None
+
+
+def _alias_key(name: str) -> str:
+    return " ".join(name.lower().replace(".", "").split())
+
+
 def _matches(result: dict[str, Any], qualifier: str) -> bool:
     q = qualifier.strip().lower().rstrip(".")
     if not q:
         return True
+    said = _shorthand(result, q)
+    if said is not None:
+        return said
     country = str(result.get("country_code") or "").upper()
     admin1 = str(result.get("admin1") or "").lower()
     country_name = str(result.get("country") or "").lower()
-    code = _state_code(q)
-    if code:
-        return _in_state(result, code)
-    if q.upper() in CA_PROVINCES and len(q) == 2:
-        return country == "CA" and admin1 == CA_PROVINCES[q.upper()].lower()
-    if q in _COUNTRY_ALIASES:
-        return country == _COUNTRY_ALIASES[q]
     return q in {admin1, country_name, country.lower()} or admin1.startswith(q) or country_name.startswith(q)
 
 
@@ -285,6 +345,9 @@ def _search(text: str) -> Place:
     if qualifiers:   # "Portland, ME 04101", "Springfield, IL, 62701": the state is what tells them apart
         last = _TRAILING_ZIP.sub("", qualifiers[-1]).strip()
         qualifiers = [*qualifiers[:-1], *([last] if last else [])]
+    meant = _nickname(head, qualifiers)
+    if meant is not None:
+        return meant
     state = next((c for c in map(_state_code, qualifiers) if c), None)
     head = _RENAMED.get((head.lower(), state), head) if state else head
     results = _geocode(head)
@@ -293,6 +356,9 @@ def _search(text: str) -> Place:
         # its weather and alerts came back as Jackson, Mississippi's (2026-12-21)
         results = _geocode(head, 100)
     if not results and qualifiers:
+        local = _local_name(head, qualifiers[0], []) if len(qualifiers) == 1 and not state else None
+        if local:   # "Ciudad de México, Mexico"
+            return _from_result(local, "search")
         results = _geocode(text)
     if not results and not qualifiers and (split := _named_state(text)):   # "Jackson Wyoming"
         return _search(split)
@@ -319,8 +385,11 @@ def _search(text: str) -> Place:
         if not filtered:
             filtered = sorted((r for r in results if all(_matches(r, q) for q in qualifiers)),
                               key=lambda r: not _town(r))  # the town before its airport
-        if filtered:
-            return _from_result(filtered[0], "search")
+        if not filtered and qualifiers[-1].lower() == "georgia":   # Tbilisi: the country, not the state
+            filtered = [r for r in results if r.get("country_code") == "GE" and _same_name(r.get("name"), head)]
+        local = _local_name(head, qualifiers[-1], filtered) if len(qualifiers) == 1 and not state else None
+        if local or filtered:
+            return _from_result(local or filtered[0], "search")
         if state:
             # a US state was named: never a place in another country ("Barrow, AK" isn't England)
             # nor one in another state: its "no active alerts" would be about somewhere else
@@ -330,6 +399,26 @@ def _search(text: str) -> Place:
                             note=f"No exact match for '{text}'; using the closest result.")
     picked = _best(results, head)
     return _from_result(picked, "search", note=_abroad_note(head, picked, results) or _other_name_note(head, picked))
+
+
+def _local_name(head: str, country: str, found: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The city people there call *head*: "Roma, Italy" was a farm in Lombardy and "Lisboa, Portugal" a village in
+    Mozambique. None when *found* already has a known town, or the country's own language has none either."""
+    def known(r: dict[str, Any]) -> bool:
+        return _town(r) and (units.num(r.get("population")) or 0) >= KNOWN_TOWN
+
+    q = _folded(country)
+    code = _COUNTRY_ALIASES.get(q)
+    cc, language = next((v for name, v in _LANGUAGES.items() if q in (name, v[0].lower()) or v[0] == code), ("", ""))
+    if not cc or any(known(r) for r in found):
+        return None
+    try:
+        for r in openmeteo.geocode(head, 10, language):
+            if r.get("country_code") == cc and known(r) and _same_name(r.get("name"), head):
+                return openmeteo.geocoded(int(r["id"])) or r   # its English name: "Rome, Lazio, IT"
+    except (http.FetchError, KeyError, ValueError):
+        pass   # the place search's own answer will do
+    return None
 
 
 def _state_example(code: str) -> str:
@@ -381,21 +470,18 @@ def in_region(result: dict[str, Any], region: str) -> bool:
     country shorthand, or a first-level region or country spelled out in full: never a prefix, so 'kansas city'
     can't turn into Kansas somewhere in a region that starts with 'city'."""
     q = " ".join(region.lower().split()).rstrip(".")
-    code = _state_code(q)
-    if code:
-        return _in_state(result, code)
-    country = str(result.get("country_code") or "").upper()
-    admin1 = str(result.get("admin1") or "").lower()
-    if len(q) == 2 and q.upper() in CA_PROVINCES:
-        return country == "CA" and admin1 == CA_PROVINCES[q.upper()].lower()
-    if q in _COUNTRY_ALIASES:
-        return country == _COUNTRY_ALIASES[q]
-    return bool(q) and q in {admin1, str(result.get("country") or "").lower()}
+    said = _shorthand(result, q)
+    if said is not None:
+        return said
+    return bool(q) and q in {str(result.get("admin1") or "").lower(), str(result.get("country") or "").lower()}
 
 
 def _in_named_region(text: str) -> Place | None:
     """'toronto on', 'london ontario', 'paris france': for a name the plain search didn't find."""
     for head, region in split_region(text):
+        meant = _nickname(head, [region])
+        if meant is not None:
+            return meant
         # the name must be the one typed: the search also matches beginnings ("north" finds Northampton)
         named = sorted((r for r in _geocode(head) if _same_name(r.get("name"), head) and in_region(r, region)),
                        key=lambda r: not _town(r))
@@ -621,7 +707,7 @@ def resolve(text: str | None = None, lat: Any = None, lon: Any = None, *, _depth
                      saved.get("country"), saved.get("region"), saved.get("timezone"), "saved",
                      district=saved.get("district"))
 
-    alias = _ALIASES.get(" ".join(raw.lower().replace(".", "").split()))
+    alias = _ALIASES.get(_alias_key(raw))
     if alias:  # "LA", "NYC": not La in Cambodia, not the Central Park weather station
         return _search(alias)
 
