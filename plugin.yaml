@@ -1,5 +1,5 @@
 name: better-weather
-version: 0.10.3
+version: 0.10.4
 manifest_version: 2
 api_version: 1
 requires_hermes: ">=0.23.2"
