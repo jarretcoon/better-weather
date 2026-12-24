@@ -145,8 +145,11 @@ def parse_day(text: Any, today: date) -> date:
         return today
     if raw == "yesterday":
         return today - timedelta(days=1)
-    if raw.endswith(" days ago") and raw.split()[0].isdigit():
-        return today - timedelta(days=int(raw.split()[0]))
+    if raw.endswith(" days ago") and raw.split()[0].isdecimal():
+        try:
+            return today - timedelta(days=int(raw.split()[0]))
+        except (OverflowError, ValueError):   # before the year 1
+            raise ValueError(f"'{text}' is too long ago.") from None
     try:
         return date.fromisoformat(raw)
     except ValueError as exc:

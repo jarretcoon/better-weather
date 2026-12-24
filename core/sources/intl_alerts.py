@@ -209,6 +209,11 @@ def _feed(url: str) -> tuple[float, dict[str, Any]]:
     return copy
 
 
+def by_level(warning: dict[str, Any]) -> int:
+    """Red first, then orange, then yellow."""
+    return {"red": 0, "orange": 1}.get(str(warning.get("level")), 2)
+
+
 def europe(country: str, lat: float, lon: float, names: Iterable[str | None] = ()) -> dict[str, Any]:
     """*names* (town, county/department, region) match warnings that list areas by name only."""
     slug = EU_SLUGS[country]
@@ -256,7 +261,8 @@ def europe(country: str, lat: float, lon: float, names: Iterable[str | None] = (
             named.append({**full, "matched_by": "region name"})
         elif rank >= 3:
             big.append(entry)
-    big.sort(key=lambda e: 0 if e["level"] == "red" else 1)
+    for found in (exact, named, big):   # the cards show the first few: never a yellow one instead of a red one
+        found.sort(key=by_level)
     return {"exact_matches": exact, "region_name_matches": named, "orange_and_red_in_country": big[:12],
             "country_counts": counts,
             "has_shapes": has_shapes, "exact": unmapped == 0,

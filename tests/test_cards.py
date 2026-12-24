@@ -231,11 +231,11 @@ def test_european_warnings_keep_their_end_and_say_when_they_start(home):
                  _ma_warning("Heavy rain", 2, ["Berlin"], onset="2026-11-15T15:00:00Z")])
     berlin = places.Place("Berlin, DE", 52.52, 13.41, country="DE", timezone="Europe/Berlin")
     r = report.alerts(berlin, None, "12h")  # 9:38 AM in Berlin
-    assert "⚠️ **Gale-force gusts** until tomorrow 1 AM" in r["card"]  # on since 8 AM
-    assert "⚠️ **Heavy rain** from 4 PM to tomorrow 1 AM" in r["card"]
+    assert "🟠 **Gale-force gusts** until tomorrow 1 AM" in r["card"]  # on since 8 AM
+    assert "🟡 **Heavy rain** from 4 PM to tomorrow 1 AM" in r["card"]
     now = report.now(berlin, "us", "12h")  # the now card kept no end before
-    assert "⚠️ **Gale-force gusts** until tomorrow 1 AM" in now["card"]
-    assert "⚠️ **Heavy rain** from 4 PM to tomorrow 1 AM" in now["card"]
+    assert "🟠 **Gale-force gusts** until tomorrow 1 AM" in now["card"]
+    assert "🟡 **Heavy rain** from 4 PM to tomorrow 1 AM" in now["card"]
     card = report._intl_alerts(berlin, "12h")
     assert [a.get("upcoming") for a in card["alerts"]] == [None, True]
 
@@ -255,7 +255,7 @@ def test_the_alerts_card_lists_orange_and_red_elsewhere_compactly(home):
     r = report.alerts(berlin, None, "12h")
     assert r["card"].splitlines() == [
         "**Berlin, State of Berlin, DE** · alerts",
-        "⚠️ **Gale-force gusts** from 1 PM to tomorrow 1 AM",
+        "🟠 **Gale-force gusts** from 1 PM to tomorrow 1 AM",
         "⚠️ Germany lists warnings by area name: only ones naming Berlin or its area are shown "
         "(3 orange/red elsewhere)",
         "🔴 Heavy persistent rain · Kreis A, Kreis B +8",

@@ -144,7 +144,7 @@ def test_model_runs_are_matched_by_date():
 
     http.set_transport_for_tests(httpx.MockTransport(handler))
     first = insight.confidence(DSM, "metric", 2)["days"][0]
-    assert first["day"] == "Mon Dec 21" and first["high_likely_range"] == "0–0°"
+    assert first["day"] == "Mon Dec 21" and first["high_likely_range"] == "0°"
 
 
 def test_a_trip_says_when_the_alert_there_starts():

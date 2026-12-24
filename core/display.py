@@ -21,8 +21,8 @@ _RULES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (("snow", "flurr", "blizzard"), "🌨️", "🌨️"),
     (("rain", "shower", "drizzle"), "🌧️", "🌧️"),
     (("fog", "haze", "smoke", "mist", "dust"), "🌫️", "🌫️"),
+    (("partly",), "⛅", "☁️"),   # before "cloudy": it's in "partly cloudy" too
     (("overcast", "mostly cloudy", "cloudy"), "☁️", "☁️"),
-    (("partly",), "⛅", "☁️"),
     (("mostly sunny", "mostly clear", "few clouds", "fair"), "🌤️", "🌙"),
     (("sunny", "clear"), "☀️", "🌙"),
     (("wind", "breez", "blustery"), "💨", "💨"),
@@ -126,11 +126,17 @@ def expected(description: Any, limit: int = 200) -> str | None:
     return _sentences(m.group(1), limit) if m else None
 
 
+def _mark(a: dict[str, Any]) -> str:
+    """🚨 for a threat to life; Europe's warnings in their own color; else ⚠️."""
+    if a.get("life_threatening"):
+        return "🚨"
+    return {"red": "🔴", "orange": "🟠", "yellow": "🟡"}.get(str(a.get("level")), "⚠️")
+
+
 def _alert_lines(alerts: list[dict[str, Any]], what: bool = True) -> list[str]:
     lines = []
     for i, a in enumerate(alerts[:4]):
-        mark = "🚨" if a.get("life_threatening") else "⚠️"
-        lines.append(f"{mark} **{a.get('event')}**{_when(a)}")
+        lines.append(f"{_mark(a)} **{a.get('event')}**{_when(a)}")
         if what and i < 2 and a.get("what"):
             lines.append(f"   {a['what']}")
     if len(alerts) > 4:
@@ -371,8 +377,7 @@ def alerts_card(r: dict[str, Any]) -> str:
     lines = [f"**{where}** · alerts"]
     statewide = r.get("place") is None  # a list for a whole state: say where each one is
     for a in alerts[:5]:
-        mark = "🚨" if a.get("life_threatening") else "⚠️"
-        lines.append(f"{mark} **{a['event']}**{_when(a)}")
+        lines.append(f"{_mark(a)} **{a['event']}**{_when(a)}")
         what = expected(a.get("description"), 280)
         if what:
             lines.append(f"   {what}")

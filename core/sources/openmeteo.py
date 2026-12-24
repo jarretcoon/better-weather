@@ -56,6 +56,27 @@ def local_times(data: Any) -> Any:
     return out
 
 
+_BEHIND = {"precipitation", "rain", "showers", "snowfall", "precipitation_probability", "wind_gusts_10m", "uv_index"}
+
+
+def from_each_time(block: dict[str, Any]) -> dict[str, Any]:
+    """The rows of an hourly (or 15-minute) block as the hour that STARTS at each time, the way the NWS counts and the
+    cards read. Open-Meteo's rain, chance of rain, gusts and UV at 3 PM are for 2 to 3 PM, so rain showed an hour
+    late; a weather code at 3 PM is the sky then, but the rain of the hour before. (After the last row: nothing.)"""
+    out = dict(block)
+    for key, values in block.items():
+        if not isinstance(values, list) or not values:
+            continue
+        if key.split("_member")[0] in _BEHIND:
+            out[key] = [*values[1:], None]
+        elif key == "weather_code":
+            falls = [(units.num(v) or 0) >= 51 for v in values] + [False]
+            later = [*values[1:], None]
+            out[key] = [after if after is not None and (falls[i + 1] or falls[i]) else here
+                        for i, (here, after) in enumerate(zip(values, later, strict=True))]
+    return out
+
+
 def get_json(url: str, params: dict[str, Any], *, ttl: float, max_stale: float) -> http.Fetched:
     """http.get_json for an Open-Meteo answer with times in it: every one on the place's clock (local_times)."""
     fetched = http.get_json(url, params, ttl=ttl, max_stale=max_stale)

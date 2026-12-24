@@ -222,7 +222,7 @@ def _is_daytime(sun: tuple[str, str] | None, hour: int, at: datetime | None = No
 def _om_hours(om: http.Fetched | None, fmt: _Fmt, count: int, lat: float | None = None,
               lon: float | None = None) -> list[dict[str, Any]]:
     data = (om.data if om else None) or {}
-    hourly = data.get("hourly") or {}
+    hourly = openmeteo.from_each_time(data.get("hourly") or {})
     times = hourly.get("time") or []
     daily = data.get("daily") or {}
     sun_by_day = {str(d)[:10]: (str(up)[11:16], str(down)[11:16])
@@ -366,11 +366,24 @@ def _brief_alert(a: dict[str, Any]) -> dict[str, Any]:
     if a.get("upcoming"):
         entry |= {"upcoming": True, "starts": a.get("starts")}
     return _clean(entry | {"until": a.get("until"), "headline": a.get("headline"), "what": a.get("what"),
+                           "level": a.get("level"),   # Europe's yellow, orange or red
                            "life_threatening": a.get("life_threatening") or None})
 
 
 def _clean(d: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in d.items() if v not in (None, "", [], {})}
+
+
+def _abroad(job: _Job, sources: list[str], notes: list[str]) -> tuple[list[dict[str, Any]], bool]:
+    """(the alerts Canada or a European country has out for the place, whether "none" would be the real answer)."""
+    found = job.result(notes)
+    if found is None:
+        notes.append("⚠️ Official alerts could not be checked — don't assume there are none")
+        return [], False
+    if found.get("source"):
+        sources.append(str(found["source"]))
+    notes.extend(found.get("notes") or [])
+    return [_brief_alert(a | {"until": a.get("ends")}) for a in found.get("alerts") or []], bool(found.get("_exact"))
 
 
 def _hpa_to_pa(value: Any) -> float | None:
@@ -494,15 +507,7 @@ def now(place: Place, units_: str, clock: str) -> dict[str, Any]:
     elif intl_job is None:
         notes.append("⚠️ Alerts could not be checked right now — don't assume there are none")
     else:
-        intl = intl_job.result(notes)
-        if intl is None:
-            notes.append("⚠️ Official alerts could not be checked — don't assume there are none")
-        else:
-            alerts = [_brief_alert(a | {"until": a.get("ends")}) for a in intl.get("alerts") or []]
-            alerts_checked = bool(intl.get("_exact"))
-            if intl.get("source"):
-                sources.append(str(intl["source"]))
-            notes.extend(intl.get("notes") or [])
+        alerts, alerts_checked = _abroad(intl_job, sources, notes)
 
     daily = ((om.data if om else None) or {}).get("daily") or {}
     sun = {}
@@ -510,8 +515,9 @@ def now(place: Place, units_: str, clock: str) -> dict[str, Any]:
     if daily.get("sunrise") and (today := fmt.now.date().isoformat()) in days_listed:  # a saved copy starts earlier
         i = days_listed.index(today)
         rises, sets = daily.get("sunrise") or [], daily.get("sunset") or []
-        sun = {"sunrise": fmt.at(rises[i] if i < len(rises) else None),
-               "sunset": fmt.at(sets[i] if i < len(sets) else None)}
+        up, down = (rises[i] if i < len(rises) else None), (sets[i] if i < len(sets) else None)
+        if up != down:   # (a day without either, far north or south, has both at midnight)
+            sun = {"sunrise": fmt.at(up), "sunset": fmt.at(down)}
     sky = _sky(place, fmt, daily)
 
     result = {
@@ -641,6 +647,7 @@ def forecast(place: Place, units_: str, clock: str, *, days: int = 7, hourly: bo
                         max(days, 4 if hourly else days))
     nws_job = jobs.start("NWS forecast", nws.forecast, point, hourly=hourly, metric=metric) if point else None
     al_job = jobs.start("NWS alerts", nws.alerts_at, place.lat, place.lon) if point or not known else None
+    intl_job = jobs.start("Official alerts", _intl_alerts, place, clock) if al_job is None else None
     om = om_job.result(notes)
     nws_fc = nws_job.result(notes) if nws_job else None
     fmt = _Fmt(units_, clock, _place_tz(place, point, om))
@@ -682,6 +689,8 @@ def forecast(place: Place, units_: str, clock: str, *, days: int = 7, hourly: bo
         else:
             result["alerts"] = _compact_alerts(nws.normalize_alerts(al.data), fmt)
             notes += [n for n in (old, COPY_NOTE if iem.is_copy(al.data) else None) if n]
+    elif intl_job is not None:   # and so does one in Toronto or Munich
+        result["alerts"], _ = _abroad(intl_job, sources, notes)
     if om is not None:
         _stale_note("Open-Meteo", om, notes)
     if not (result.get("hours") or result.get("periods") or result.get("days")):
@@ -798,7 +807,7 @@ def _intl_alerts(place: Place, clock: str) -> dict[str, Any]:
                 _mark_upcoming(a, fmt)
                 _iso_times(a, fmt)
                 a["starts"], a["ends"] = fmt.at(a.get("starts")), fmt.at(a.get("ends"))
-        found = eu["exact_matches"] + eu["region_name_matches"]
+        found = sorted(eu["exact_matches"] + eu["region_name_matches"], key=intl_alerts.by_level)
         big = eu["orange_and_red_in_country"]  # the first dozen: count them from the country's totals
         counts = eu["country_counts"]
         elsewhere = (counts.get("orange", 0) + counts.get("red", 0)

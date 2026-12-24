@@ -46,6 +46,13 @@ def _amount(mm: float, metric: bool) -> str:
     return f"{mm:.1f} mm" if metric else f"{mm / 25.4:.2f} in"
 
 
+def _range(low: int, high: int, unit: str = "°") -> str:
+    """'31–38°', '-9 to -2°' (a dash between two minus signs can't be read), or '31°' when they're the same."""
+    if low == high:
+        return f"{low}{unit}"
+    return f"{low}{' to ' if low < 0 else '–'}{high}{unit}"
+
+
 def confidence(place: Place, units_: str, days: int = 7) -> dict[str, Any]:
     days = max(1, min(int(days or 7), 10))
     notes: list[str] = []
@@ -91,8 +98,9 @@ def confidence(place: Place, units_: str, days: int = 7) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "day": f"{dt.strftime('%a %b')} {dt.day}" if dt else day,
             "runs": n,
-            "high_likely_range": f"{t(_pct(highs, 0.1))}–{t(_pct(highs, 0.9))}°",
-            "low_likely_range": f"{t(_pct(lows, 0.1))}–{t(_pct(lows, 0.9))}°" if lows else None,
+            "high_likely_range": _range(t(_pct(highs, 0.1)), t(_pct(highs, 0.9))),
+            "low_likely_range": _range(t(_pct(lows, 0.1)), t(_pct(lows, 0.9))) if lows else None,
+            "falls_as": "snow" if _pct(highs, 0.9) <= 0 else None,   # below freezing all day: a trace isn't rain
             "temperature_confidence": label,
             "chance_any_precip_pct": round(100 * sum(v >= WET_MM for v in rain) / len(rain)) if rain else None,
             "chance_half_inch_plus_pct": round(100 * sum(v >= SOAKING_MM for v in rain) / len(rain)) if rain else None,
@@ -250,7 +258,7 @@ def best_time(place: Place, activity: Any, units_: str, clock: str, days: int = 
     data = fetched.data or {}
     tz = units.zone(data.get("timezone"), data.get("utc_offset_seconds"))
     now = now_utc().astimezone(tz)
-    hourly = data.get("hourly") or {}
+    hourly = openmeteo.from_each_time(data.get("hourly") or {})
     rows = []
     for i, stamp in enumerate(hourly.get("time") or []):
         dt = units.parse_time(stamp)
@@ -270,13 +278,13 @@ def best_time(place: Place, activity: Any, units_: str, clock: str, days: int = 
         at = row["dt"].timestamp()
         if rule["light"] == "night" and astro.sun_altitude(at, place.lat, place.lon) > DARK_SUN_ALTITUDE:
             continue   # after sunset, but not dark yet
+        if rule.get("prefer_hours") and not (rule["prefer_hours"][0] <= row["dt"].hour < rule["prefer_hours"][1]):
+            continue   # nobody grills at 3 AM, however mild it is
         score, why = _score(row, rule)
         if rule["light"] == "night":
             off, moon = _moonlight(at, place)
             score = max(0, round(score - off))
             why += [moon] if moon else []
-        if rule.get("prefer_hours") and not (rule["prefer_hours"][0] <= row["dt"].hour < rule["prefer_hours"][1]):
-            score -= 15
         if rule.get("dry_before_h"):
             before = [units.num(r.get("precipitation")) or 0 for r in rows[max(0, idx - rule["dry_before_h"]):idx]]
             if sum(before) >= 0.5:
@@ -300,11 +308,12 @@ def best_time(place: Place, activity: Any, units_: str, clock: str, days: int = 
         pop = max((units.num(r.get("precipitation_probability")) or 0) for r, _, _ in win)
         wind = max((units.num(r.get("wind_speed_10m")) or 0) for r, _, _ in win)
         ends = [round(f if metric else units.c_to_f(f)) for f in (min(feels_v), max(feels_v))] if feels_v else []
-        rng = (f"{ends[0]}" if ends[0] == ends[1] else f"{ends[0]}–{ends[1]}") + ("°C" if metric else "°F") \
-            if ends else None
+        rng = _range(ends[0], ends[1], "°C" if metric else "°F") if ends else None
+        same_day = (end - timedelta(minutes=1)).date() == start.date()   # (midnight still belongs to the evening)
         issues = sorted({w for _, _, ws in win for w in ws})
         return {k: v for k, v in {
-            "from": units.day_clock(start, clock, now), "to": units.clock(end, clock),
+            "from": units.day_clock(start, clock, now),
+            "to": units.clock(end, clock) if same_day else units.day_clock(end, clock, now),
             "hours": len(win), "score": round(sum(s for _, s, _ in win) / len(win)),
             "feels_like": rng, "max_rain_chance_pct": round(pop),
             "max_wind": units.speed(wind, units_), "watch_out_for": issues or None}.items() if v is not None}
