@@ -10,6 +10,7 @@ from .. import http, units
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
+GEOCODE_ID_URL = "https://geocoding-api.open-meteo.com/v1/get"
 
 CURRENT_VARS = (
     "temperature_2m,relative_humidity_2m,dew_point_2m,apparent_temperature,is_day,precipitation,"
@@ -109,12 +110,19 @@ def forecast(lat: float, lon: float, days: int = 7, past_days: int = 0) -> http.
     return get_json(FORECAST_URL, params, ttl=http.TTL_MODEL, max_stale=12 * 3600)
 
 
-def geocode(name: str, count: int = 10) -> list[dict[str, Any]]:
-    params = {"name": name, "count": count, "language": "en", "format": "json"}
+def geocode(name: str, count: int = 10, language: str = "en") -> list[dict[str, Any]]:
+    params = {"name": name, "count": count, "language": language, "format": "json"}
     fetched = http.get_json(GEOCODE_URL, params, ttl=http.TTL_GEOCODE, max_stale=60 * 24 * 3600)
     data = fetched.data or {}
     results = data.get("results") if isinstance(data, dict) else None
     return list(results or [])
+
+
+def geocoded(place_id: int) -> dict[str, Any]:
+    """One place of the search by its id, with its names in English."""
+    params = {"id": place_id, "language": "en", "format": "json"}
+    data = http.get_json(GEOCODE_ID_URL, params, ttl=http.TTL_GEOCODE, max_stale=60 * 24 * 3600).data
+    return data if isinstance(data, dict) else {}
 
 
 # WMO weather interpretation codes (used by Open-Meteo).
