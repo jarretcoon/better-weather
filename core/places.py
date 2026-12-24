@@ -7,22 +7,19 @@ import json
 import logging
 import os
 import re
+import sys
 import tempfile
 import threading
+import time
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from . import http, settings, units
 from .sources import nws, openmeteo
-
-try:
-    import fcntl
-except ImportError:   # Windows
-    fcntl = None  # type: ignore[assignment]
 
 US_STATES = {
     "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California",
@@ -490,7 +487,14 @@ def _write_places(path: Path, places: dict[str, Any]) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(places, handle, ensure_ascii=False, indent=1)
-        os.replace(tmp, path)
+        for wait in (0.02, 0.1, 0.5, None):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:   # Windows, while another program is reading the file: it's done in a moment
+                if wait is None:
+                    raise
+                time.sleep(wait)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
@@ -524,18 +528,46 @@ def _store_places(places: dict[str, Any]) -> None:
 
 
 @contextmanager
+def _file_lock(handle: IO[str]) -> Iterator[None]:
+    """The file held for this program alone; on a disk without locks, simply carries on."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        held, tries = False, 500   # (about 10 s: its own waiting kind looks only once a second)
+        while not held and tries:
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                held = True
+            except OSError:
+                tries -= 1
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            if held:
+                handle.seek(0)
+                with suppress(OSError):
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        with suppress(OSError):
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield   # (closing the file lets go)
+
+
+@contextmanager
 def _changing_places() -> Iterator[None]:
     """One change at a time, also between programs: the gateway, the Desktop app and a terminal chat share the file,
     and two saving at once lost each other's places."""
     path = _places_path()
     with _places_lock:
-        if path is None or fcntl is None:   # in memory, or Windows
+        if path is None:   # in memory
             yield
             return
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path.with_name(".places.lock"), "w", encoding="utf-8") as handle:
-            with suppress(OSError):   # a disk without locks: as before
-                fcntl.flock(handle, fcntl.LOCK_EX)
+        with open(path.with_name(".places.lock"), "a", encoding="utf-8") as handle, _file_lock(handle):
             yield
 
 
