@@ -242,7 +242,7 @@ def test_consumers_get_the_corrected_times():
     got = openmeteo.forecast(41.6, -93.6, 3).data
     assert got["daily"]["sunrise"] == ["2027-03-14T07:28"]
     assert [t[11:] for t in got["hourly"]["time"]] == ["00:00", "01:00", "03:00", "04:00", "05:00"]
-    windows = insight.best_time(DSM, "outdoor", "us", "12h")["best_windows"]
+    windows = insight.best_time(DSM, "walk", "us", "12h")["best_windows"]
     assert [w["hours"] for w in windows] == [5], "the jump from 1 AM to 3 AM doesn't split a window"
 
 

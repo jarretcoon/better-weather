@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 import time
 import xml.etree.ElementTree as ET
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
 
 from . import http, places, report, units
@@ -186,7 +186,7 @@ def airport(code: str, units_: str, clock: str) -> dict[str, Any]:
         return result
     result["source"] += ", FAA NAS status"
     try:
-        status = faa_status(faa_code(icao))
+        status = faa_status(faa_code(icao), tz, clock)
         result["faa_status"] = status or "No delays or closures reported"
     except http.FetchError as exc:
         result.setdefault("notes", []).append(f"FAA status unavailable ({exc})")
@@ -238,7 +238,34 @@ def _taf(icao: str, tz: Any, clock: str, now: datetime) -> list[dict[str, Any]]:
     return periods[:8]
 
 
-def faa_status(code: str) -> list[dict[str, Any]]:
+_CLOSED_TO = re.compile(r"\bCLSD TO (.+?)(?= EXC\b| CTC\b| \d{10}-|$)")
+_DAILY = re.compile(r"\bDLY (\d{2})(\d{2})-(\d{2})(\d{2})\b")
+_EVERYONE = re.compile(r"\b(ALL|ACR|AIR CARRIERS?|(?<!NON )(?<!NON-)SKED|SCHEDULED)\b")
+
+
+def _closure(reason: str, reopens: str, tz: tzinfo, clock: str) -> dict[str, str]:
+    """An airport closure notice ("!SNA 12/050 SNA AD AP CLSD DLY 0700-1415 …", times in UTC) in plain words: "closed"
+    says when, "only" says to whom when airline flights aren't meant."""
+    to = _CLOSED_TO.search(reason)
+    if to and not _EVERYONE.search(to[1]):
+        private = re.search(r"\b(GA|NON SKED|TRANSIENT|PVT)\b", to[1])
+        return {"only": "some private planes" if private else f"some aircraft ({to[1]})"}
+    now = now_utc()
+    bits = []
+    if daily := _DAILY.search(reason):
+        start, end = (now.replace(hour=int(daily[i]) % 24, minute=int(daily[i + 1]), second=0, microsecond=0)
+                      .astimezone(tz) for i in (1, 3))
+        bits.append(f"every day {units.clock(start, clock)} to {units.clock(end, clock)}")
+    try:
+        end = datetime.strptime(f"{now.year} {reopens}", "%Y %b %d at %H:%M UTC.").replace(tzinfo=UTC)
+        end = end.replace(year=now.year + 1) if end < now - timedelta(days=2) else end
+        bits.append(f"until {units.day_clock(end.astimezone(tz), clock, now.astimezone(tz))}")
+    except ValueError:
+        pass
+    return {"closed": ", ".join(bits) or "no reopening time given"}
+
+
+def faa_status(code: str, tz: tzinfo = UTC, clock: str = "12h") -> list[dict[str, Any]]:
     """Delays, ground stops and closures the FAA lists for one airport (3-letter code)."""
     data = _faa_xml()
     root = ET.fromstring(data)
@@ -255,6 +282,8 @@ def faa_status(code: str) -> list[dict[str, Any]]:
                     if text:
                         fields[f"{child.tag}_{sub.tag}".replace("Arrival_Departure_", "")] = text
             fields.pop("ARPT", None)
+            if "CLSD" in fields.get("Reason", ""):
+                fields |= _closure(fields["Reason"], fields.get("Reopen", ""), tz, clock)
             out.append({"type": kind, **fields})
     return out
 
@@ -282,13 +311,13 @@ def arrival(place: Place, arrive: str | None, units_: str, clock: str) -> dict[s
     if when < now - timedelta(hours=1):
         return {"place": place.public(), "error": "That arrival time has already passed.",
                 "hint": "Give the arrival as YYYY-MM-DDTHH:MM, local time at the destination."}
-    hourly = data.get("hourly") or {}
+    hourly = openmeteo.from_each_time(data.get("hourly") or {})
     best: tuple[float, int] | None = None
     for i, stamp in enumerate(hourly.get("time") or []):
         dt = units.parse_time(stamp)
         if dt is None:
             continue
-        gap = abs((units.in_zone(dt, tz) - when).total_seconds())
+        gap = abs((units.in_zone(dt, tz) + timedelta(minutes=29) - when).total_seconds())   # the hour it's in
         if best is None or gap < best[0]:
             best = (gap, i)
     if best is None or best[0] > 3 * 3600:
@@ -301,7 +330,8 @@ def arrival(place: Place, arrive: str | None, units_: str, clock: str) -> dict[s
 
     result: dict[str, Any] = {
         "place": place.public(),
-        "arriving": units.day_clock(when, clock, now),
+        # the day by name: "tomorrow" there can be today or the day after here
+        "arriving": f"{when:%a} {when:%b} {when.day}, {units.clock(when, clock)}",
         "expected": {k: v for k, v in {
             "temp": units.temp(pick("temperature_2m"), units_),
             "feels_like": units.temp(pick("apparent_temperature"), units_),

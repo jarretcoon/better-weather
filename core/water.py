@@ -17,6 +17,7 @@ TIDES = "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter"
 MARINE = "https://marine-api.open-meteo.com/v1/marine"
 RIVER_RADIUS_DEG = 0.35
 TIDE_MAX_KM = 60
+M_PER_FT = 0.3048
 FLOOD_ORDER = {"major": 4, "moderate": 3, "minor": 2, "action": 1, "no_flooding": 0}
 FLOOD_WORDS = {"major": "MAJOR FLOODING", "moderate": "moderate flooding", "minor": "minor flooding",
                "action": "near flood stage", "no_flooding": "normal"}
@@ -29,7 +30,14 @@ def _km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 6371 * 2 * math.asin(math.sqrt(a))
 
 
-def rivers(place: Place) -> dict[str, Any]:
+def _level(value: float, unit: Any, metric: bool) -> str:
+    """'4.2 ft', or '1.3 m'."""
+    unit = str(unit or "ft")
+    return f"{value * M_PER_FT:.1f} m" if metric and unit == "ft" else f"{value:.1f} {unit}"
+
+
+def rivers(place: Place, units_: str = "us") -> dict[str, Any]:
+    metric = units_ == "metric"
     r = RIVER_RADIUS_DEG
     fetched = http.get_json(NWPS, {"bbox.xmin": round(place.lon - r, 3), "bbox.ymin": round(place.lat - r, 3),
                                    "bbox.xmax": round(place.lon + r, 3), "bbox.ymax": round(place.lat + r, 3),
@@ -48,10 +56,11 @@ def rivers(place: Place) -> dict[str, Any]:
         gauges.append({
             "lid": g.get("lid"), "name": g.get("name"),
             "distance_km": round(_km(place.lat, place.lon, g["latitude"], g["longitude"]), 1),
-            "level_now": f"{stage:.1f} {obs.get('primaryUnit') or 'ft'}",
+            "level_now": _level(stage, obs.get("primaryUnit"), metric),
             "status": FLOOD_WORDS[cat], "_rank": FLOOD_ORDER[cat],
-            "forecast": (f"{units.num(fc.get('primary')):.1f} {fc.get('primaryUnit') or 'ft'}, {FLOOD_WORDS[fcat]}"
-                         if fcat in FLOOD_ORDER and (units.num(fc.get("primary")) or -999) > -999 else None),
+            "forecast": (f"{_level(ahead, fc.get('primaryUnit'), metric)}, {FLOOD_WORDS[fcat]}"
+                         if fcat in FLOOD_ORDER and (ahead := units.num(fc.get("primary"))) is not None
+                         and ahead > -999 else None),
             "_frank": FLOOD_ORDER.get(fcat, 0),
         })
     gauges.sort(key=lambda g: (-max(g["_rank"], g["_frank"]), g["distance_km"]))
@@ -63,7 +72,10 @@ def rivers(place: Place) -> dict[str, Any]:
             stages = {k: cats[k]["stage"] for k in ("action", "minor", "moderate", "major")
                       if isinstance(cats.get(k), dict) and (units.num(cats[k].get("stage")) or -1) > 0}
             if stages:
-                g["flood_stages_ft"] = stages
+                if metric:
+                    g["flood_stages_m"] = {k: round(v * M_PER_FT, 1) for k, v in stages.items()}
+                else:
+                    g["flood_stages_ft"] = stages
         except http.FetchError:
             pass
     worst = max((max(g["_rank"], g["_frank"]) for g in gauges), default=0)
@@ -75,7 +87,8 @@ def rivers(place: Place) -> dict[str, Any]:
     return {"gauges": top, "flooding_nearby": worst >= 2, "near_flood_stage": worst == 1}
 
 
-def tides(place: Place, clock: str) -> dict[str, Any] | None:
+def tides(place: Place, clock: str, units_: str = "us") -> dict[str, Any] | None:
+    metric = units_ == "metric"
     stations = http.get_json(TIDE_STATIONS, {"type": "tidepredictions"}, ttl=30 * 24 * 3600,
                              max_stale=180 * 24 * 3600).data or {}
     best: tuple[float, dict[str, Any]] | None = None
@@ -102,9 +115,10 @@ def tides(place: Place, clock: str) -> dict[str, Any] | None:
         if dt is None:
             continue
         dt = dt.replace(tzinfo=UTC).astimezone(tz)  # asked in GMT: the station's own zone isn't known here
+        feet = units.num(p.get("v"))
+        height = {"height_m": None if feet is None else round(feet * M_PER_FT, 2)} if metric else {"height_ft": feet}
         (upcoming if dt >= now else past).append(
-            {"time": units.day_clock(dt, clock, now), "type": "high" if p.get("type") == "H" else "low",
-             "height_ft": units.num(p.get("v"))})
+            {"time": units.day_clock(dt, clock, now), "type": "high" if p.get("type") == "H" else "low", **height})
     out: dict[str, Any] = {"station": f"{station.get('name')} ({round(best[0])} km away)", "next": upcoming[:5]}
     if past:  # the one just gone (the request starts an hour or two back), kept apart from what's next
         out["last"] = past[-1]
@@ -139,12 +153,12 @@ def water(place: Place, units_: str, clock: str) -> dict[str, Any]:
     notes: list[str] = []
     if place.maybe_us:
         try:
-            result["rivers"] = rivers(place)
+            result["rivers"] = rivers(place, units_)
             result["sources"].append("NOAA National Water Prediction Service")
         except http.FetchError as exc:
             notes.append(f"River levels unavailable ({exc})")
         try:
-            tide = tides(place, clock)
+            tide = tides(place, clock, units_)
             if tide:
                 result["tides"] = tide
                 result["sources"].append("NOAA Tides and Currents")

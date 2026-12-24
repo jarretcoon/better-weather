@@ -82,8 +82,11 @@ def _instability(cape: float) -> str:
             else "strong" if cape < 4000 else "extreme")
 
 
-def compute(prof: dict[str, np.ndarray]) -> dict[str, Any]:
+def compute(prof: dict[str, np.ndarray], south: bool = False) -> dict[str, Any]:
+    """*south*: south of the equator storms spin the other way and move left of the wind. The mirror image of the
+    wind (north and south swapped) makes that the northern case; the storm's motion is turned back at the end."""
     p, t, td, z, u, v = prof["p"], prof["t"], prof["td"], prof["z"], prof["u"], prof["v"]
+    v = -v if south else v
     agl = z - z[0]
     sb = thermo.surface_parcel(p, t, td)
     ml = thermo.mixed_layer_parcel(p, t, td)
@@ -99,7 +102,8 @@ def compute(prof: dict[str, np.ndarray]) -> dict[str, Any]:
     scp_shear = 0.0 if shear6 < 10.0 else min(shear6, 20.0) / 20.0
     scp = max(0.0, mu.cape / 1000.0 * srh3 / 50.0 * scp_shear)
     return {
-        "sb": sb, "ml": ml, "mu": mu, "storm": storm, "shear6": shear6, "srh1": srh1, "srh3": srh3,
+        "sb": sb, "ml": ml, "mu": mu, "storm": (storm[0], -storm[1]) if south else storm,
+        "shear6": shear6, "srh1": srh1, "srh3": srh3,
         "lcl_h": lcl_h, "stp": stp, "scp": scp,
         "ecape": thermo.ecape(z, p, t, td, u, v, mu.cape),
         "lapse_700_500": thermo.lapse_rate(p, t, z, 70000.0, 50000.0),
@@ -155,7 +159,8 @@ def sounding(place: Place, units_: str, clock: str, *, model: str = "gfs", hours
     tz = units.zone(data.get("timezone"), data.get("utc_offset_seconds"))
     now = now_utc().astimezone(tz)
     stamps = [units.parse_time(s) for s in hourly.get("time") or []]
-    r = compute(prof)
+    south = place.lat < 0
+    r = compute(prof, south)
     us = units_ != "metric"
 
     def height(m: float | None) -> str | None:
@@ -197,8 +202,9 @@ def sounding(place: Place, units_: str, clock: str, *, model: str = "gfs", hours
         "ecape_jkg": None if r["ecape"] is None else round(r["ecape"]),
         "lapse_rate_700_500_c_per_km": None if r["lapse_700_500"] is None else round(r["lapse_700_500"], 1),
         "bulk_shear_0_6km": f"{round(shear_kt)} kt" if us else f"{r['shear6']:.0f} m/s",
-        "storm_motion_right": (f"from {round(storm_from)}° at {round(math.hypot(su, sv) * MS_TO_KT)} kt" if us
-                               else f"from {round(storm_from)}° at {math.hypot(su, sv):.0f} m/s"),
+        "storm_motion_left" if south else "storm_motion_right": (
+            f"from {round(storm_from)}° at {round(math.hypot(su, sv) * MS_TO_KT)} kt" if us
+            else f"from {round(storm_from)}° at {math.hypot(su, sv):.0f} m/s"),
         "helicity_0_1km": round(r["srh1"]), "helicity_0_3km": round(r["srh3"]),
         "precipitable_water": f"{r['pwat_mm'] / 25.4:.2f} in" if us else f"{r['pwat_mm']:.0f} mm",
         "freezing_level": height(r["freezing_h"]) or "at the ground",

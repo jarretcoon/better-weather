@@ -183,7 +183,8 @@ def confidence_card(r: dict[str, Any]) -> str:
             bits = f" · ❄️ {snow}%" + (f" ({big}% for {'5+ cm' if metric else '2+ in'})" if big else "")
         elif wet is not None and wet >= 10:
             soaking = d.get("chance_half_inch_plus_pct")
-            bits = f" · ☔ {wet}%" + (f" ({soaking}% for {'13+ mm' if metric else '½+ in'})" if soaking else "")
+            falls = "❄️" if d.get("falls_as") == "snow" else "☔"
+            bits = f" · {falls} {wet}%" + (f" ({soaking}% for {'13+ mm' if metric else '½+ in'})" if soaking else "")
         elif wet is not None:
             bits = " · dry"
         lines.append(f"{_SURE.get(d.get('temperature_confidence'), '⚪')} **{str(d.get('day')).split()[0]}** "
@@ -250,11 +251,24 @@ def _faa(status: Any) -> list[str]:
         return [f"✅ {status}"] if status else []
     out = []
     for s in status:
+        if s.get("only"):   # LAS, LAX and SAN are "closed" to unscheduled private planes all year: no traveler's news
+            line = f"ℹ️ Closed only to {s['only']}, not to airline flights"
+            out += [line] if line not in out else []
+            continue
+        if s.get("closed"):
+            out.append(f"🛑 **Airport closed** · {s['closed']}")
+            continue
         how_long = next((s[k] for k in ("Avg", "Max", "End_Time", "Reopen", "Min") if s.get(k)), None)
         label = "until" if s.get("End_Time") or s.get("Reopen") else "about"
         out.append(f"🛑 **{s.get('type')}**" + (f" · {s['Reason']}" if s.get("Reason") else "")
                    + (f" · {label} {how_long}" if how_long else ""))
-    return out
+    return out if any(not x.startswith("ℹ️") for x in out) else ["✅ No delays or closures reported", *out]
+
+
+def _worse(cat: str, than: str) -> int:
+    """How many steps worse for flying *cat* is (negative: better; 0 when either isn't known)."""
+    order = list(_FLYING)
+    return order.index(cat) - order.index(than) if cat in order and than in order else 0
 
 
 def travel_card(r: dict[str, Any]) -> str:
@@ -275,17 +289,24 @@ def travel_card(r: dict[str, Any]) -> str:
                     f"visibility {_miles(now['visibility_mi'])}" if now.get("visibility_mi") is not None else None]
             lines.append(f"{_FLYING.get(code, '⚪')} **Now** · " + " · ".join(str(b) for b in bits if b))
         last = ""
+        seen = str(now.get("flight_category") or "").partition(": ")[0]
         for f in a.get("forecast") or []:
             cat = str(f.get("flight_category") or "")
-            if f.get("from") == "now" or not cat or (cat == last and not f.get("type")):
-                last = cat or last
+            passing = f.get("type") in ("temporarily", "possibly")   # what holds comes back after it
+            if not cat:
+                continue
+            if f.get("from") == "now":
+                if seen and _worse(cat, seen) <= 0:   # nothing the report above doesn't say already
+                    last = last if passing else cat
+                    continue
+            elif cat == last and not f.get("type"):
                 continue   # only what changes: the next hours at the same category add nothing
             kind = f" ({f['type']})" if f.get("type") else ""
             low = f" · clouds at {f['ceiling_ft']:,} ft" if f.get("ceiling_ft") and cat != "VFR" else ""
-            start = str(f.get("from") or "")
+            start = f"until {f['to']}" if f.get("from") == "now" and f.get("to") else str(f.get("from") or "")
             lines.append(f"{_FLYING.get(cat, '⚪')} **{start[:1].upper()}{start[1:]}**{kind} · "
                          f"{_FLYING_WORDS.get(cat, cat)}{low}{' · 💨 ' + f['wind'] if f.get('wind') else ''}")
-            last = cat if not f.get("type") else last
+            last = last if passing else cat
         lines += [n for n in a.get("notes") or [] if n.startswith("⚠️")]
     d = r.get("destination") or {}
     if d:
@@ -321,8 +342,10 @@ def water_card(r: dict[str, Any]) -> str:
     lines = [_head(r, "water")]
     gauges = (r.get("rivers") or {}).get("gauges") or []
     for g in gauges[:4]:
-        floods = (g.get("flood_stages_ft") or {}).get("minor")
-        at = f" · floods at {floods:g} ft" if isinstance(floods, (int, float)) and g.get("status") == "normal" else ""
+        unit = "m" if "flood_stages_m" in g else "ft"
+        floods = (g.get(f"flood_stages_{unit}") or {}).get("minor")
+        calm = isinstance(floods, (int, float)) and g.get("status") == "normal"
+        at = f" · floods at {floods:g} {unit}" if calm else ""
         soon = str(g.get("forecast") or "")
         ahead = f" · forecast {soon}" if soon and not soon.endswith(", normal") else ""
         name = re.sub(r" \(in [A-Z0-9]+\)$", "", str(g.get("name")))  # the datum its feet count from
@@ -332,7 +355,8 @@ def water_card(r: dict[str, Any]) -> str:
     if tides.get("next"):
         lines.append(f"🌊 **Tides** · {tides.get('station')}")
         lines += [f"   {'⬆️ High' if t.get('type') == 'high' else '⬇️ Low'} {t.get('time')}"
-                  + (f" · {t['height_ft']:.1f} ft" if isinstance(t.get("height_ft"), (int, float)) else "")
+                  + (f" · {t['height_ft']:.1f} ft" if isinstance(t.get("height_ft"), (int, float)) else
+                     f" · {t['height_m']:.1f} m" if isinstance(t.get("height_m"), (int, float)) else "")
                   for t in tides["next"][:4]]
     w = r.get("waves") or {}
     if w:

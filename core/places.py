@@ -7,12 +7,16 @@ import json
 import logging
 import os
 import re
+import sys
 import tempfile
 import threading
+import time
 import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from . import http, settings, units
 from .sources import nws, openmeteo
@@ -55,7 +59,13 @@ _TERRITORIES = {"PR", "GU", "VI", "AS", "MP"}
 _RENAMED = {("barrow", "AK"): "Utqiagvik"}  # 2016
 # common US shorthands, typed on their own (dots dropped: "L.A.", "D.C.")
 _ALIASES = {"la": "Los Angeles, CA", "nyc": "New York, NY", "sf": "San Francisco, CA", "dc": "Washington, DC",
-            "philly": "Philadelphia, PA", "vegas": "Las Vegas, NV", "district of columbia": "Washington, DC"}
+            "philly": "Philadelphia, PA", "vegas": "Las Vegas, NV", "district of columbia": "Washington, DC",
+            # regions and older names the place search only knows as some village far away ("Kiev": one in Russia)
+            "kona": "Kailua-Kona, HI", "big island": "Hilo, HI", "oahu": "Honolulu, HI",
+            "yosemite": "Yosemite Valley, CA", "tahoe": "South Lake Tahoe, CA", "lake tahoe": "South Lake Tahoe, CA",
+            "goa": "Panjim, India",
+            "kiev": "Kyiv, Ukraine", "bombay": "Mumbai, India", "bangalore": "Bengaluru, India",
+            "calcutta": "Kolkata, India", "saigon": "Ho Chi Minh City, Vietnam", "peking": "Beijing, China"}
 # a well-known place in each state, for "Which place in Iowa? Try 'Des Moines, IA'"
 _STATE_EXAMPLES = {
     "AL": "Birmingham", "AK": "Anchorage", "AZ": "Phoenix", "AR": "Little Rock", "CA": "Los Angeles",
@@ -239,6 +249,34 @@ def _named_state(text: str) -> str | None:
     return None
 
 
+KNOWN_TOWN = 5_000   # people: a place by exactly the name typed counts over a big near-miss from here up
+
+
+def _best(results: list[dict[str, Any]], head: str) -> dict[str, Any]:
+    """The one meant by a bare name. The search puts big places first even when they only start or sound like it:
+    Nadi (Fiji) was Nadiād, India, and Bath was Bathinda. A small place by the exact name doesn't count: "Munchen" is
+    Munich, not the hamlet München."""
+    first = results[0]
+    if _plain(first.get("name")) == _plain(head):
+        return first
+
+    def people(r: dict[str, Any]) -> float:
+        return units.num(r.get("population")) or 0
+
+    if _same_name(first.get("name"), head):   # only an accent apart: Bāli, West Bengal, unless a bigger "Bali" exists
+        return max((r for r in results if _plain(r.get("name")) == _plain(head) and people(r) > people(first)),
+                   key=people, default=first)
+    return next((r for r in results if _same_name(r.get("name"), head) and people(r) >= KNOWN_TOWN), first)
+
+
+def _other_name_note(head: str, picked: dict[str, Any]) -> str | None:
+    """'Todaya' for 'today': say which place it is when its name isn't the one typed ('New York City' is close)."""
+    typed, name = _folded(head), _folded(picked.get("name"))
+    if _same_name(head, name) or f" {name} " in f" {typed} " or f" {typed} " in f" {name} ":   # "Kauai" Island
+        return None
+    return f"Using {_label(picked)}."
+
+
 def _search(text: str) -> Place:
     parts = [p.strip() for p in text.split(",") if p.strip()]
     if not parts:
@@ -290,7 +328,8 @@ def _search(text: str) -> Place:
                              "Check the spelling, or try a ZIP code, an airport code like KDSM, or coordinates.")
         return _from_result(results[0], "search",
                             note=f"No exact match for '{text}'; using the closest result.")
-    return _from_result(results[0], "search", note=_abroad_note(head, results[0], results))
+    picked = _best(results, head)
+    return _from_result(picked, "search", note=_abroad_note(head, picked, results) or _other_name_note(head, picked))
 
 
 def _state_example(code: str) -> str:
@@ -448,7 +487,14 @@ def _write_places(path: Path, places: dict[str, Any]) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(places, handle, ensure_ascii=False, indent=1)
-        os.replace(tmp, path)
+        for wait in (0.02, 0.1, 0.5, None):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:   # Windows, while another program is reading the file: it's done in a moment
+                if wait is None:
+                    raise
+                time.sleep(wait)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
@@ -481,10 +527,54 @@ def _store_places(places: dict[str, Any]) -> None:
     _write_places(path, places)
 
 
+@contextmanager
+def _file_lock(handle: IO[str]) -> Iterator[None]:
+    """The file held for this program alone; on a disk without locks, simply carries on."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        held, tries = False, 500   # (about 10 s: its own waiting kind looks only once a second)
+        while not held and tries:
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                held = True
+            except OSError:
+                tries -= 1
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            if held:
+                handle.seek(0)
+                with suppress(OSError):
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        with suppress(OSError):
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield   # (closing the file lets go)
+
+
+@contextmanager
+def _changing_places() -> Iterator[None]:
+    """One change at a time, also between programs: the gateway, the Desktop app and a terminal chat share the file,
+    and two saving at once lost each other's places."""
+    path = _places_path()
+    with _places_lock:
+        if path is None:   # in memory
+            yield
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path.with_name(".places.lock"), "a", encoding="utf-8") as handle, _file_lock(handle):
+            yield
+
+
 def save_place(name: str, place: Place) -> dict[str, Any]:
     record = place.public()
     record["kind"] = "saved"
-    with _places_lock:
+    with _changing_places():
         places = saved_places()
         places[name.strip().lower()] = record
         _store_places(places)
@@ -492,7 +582,7 @@ def save_place(name: str, place: Place) -> dict[str, Any]:
 
 
 def remove_place(name: str) -> bool:
-    with _places_lock:
+    with _changing_places():
         places = saved_places()
         if places.pop(name.strip().lower(), None) is None:
             return False

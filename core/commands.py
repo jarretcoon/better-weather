@@ -30,7 +30,11 @@ def run(raw_args: str) -> str:
     try:
         if sub in {"help", "-h", "--help", "?"}:
             return USAGE
-        if sub == "forecast":
+        if sub in {"now", "today", "tonight"}:   # not Todaya in the Philippines
+            return report.now(places.resolve(rest), s.units, s.clock)["card"]
+        if sub == "tomorrow":
+            return report.forecast(places.resolve(rest), s.units, s.clock, days=2)["card"]
+        if sub in {"forecast", "week"}:
             return report.forecast(places.resolve(rest), s.units, s.clock, days=7)["card"]
         if sub == "hourly":
             return report.forecast(places.resolve(rest), s.units, s.clock, hourly=True, hours=12)["card"]

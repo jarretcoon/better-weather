@@ -190,6 +190,7 @@ def _format_new(alert: dict[str, Any], place: str, fmt_time: Any, now: datetime)
 
 
 _THREAT = {"CATASTROPHIC": 4, "DESTRUCTIVE": 3, "CONSIDERABLE": 2, "OBSERVED": 1}
+UNTOLD = _THREAT["OBSERVED"]   # pushed from the copy, which doesn't say: only a real damage threat is news then
 STARTS_EARLIER = timedelta(minutes=60)   # a start moved up by this much is worth a push
 
 
@@ -414,13 +415,15 @@ def check(config: dict[str, Any], state: dict[str, Any], *,
             messages.append(("🔺 This warning is now more dangerous.\n" if worse else "")
                             + _format_new(alert, place, fmt_time, now) + source)
             sent[key] = {"event": alert["event"], "ends": alert.get("ends"), "id": alert["id"],
-                         "at": time.time(), "missed": 0, "threat": level_now, "starts": alert.get("starts")}
+                         "at": time.time(), "missed": 0, "threat": UNTOLD if via_copy else level_now,
+                         "starts": alert.get("starts")}
             state.setdefault("unconfirmed", {})[key] = doubts
             continue
         previous["missed"] = 0
         previous.pop("gone_at", None)
         previous["id"] = alert["id"]
-        previous["threat"] = level_now
+        if not via_copy:   # the copy has no damage tags: "none" there would make the NWS's own look like a step up
+            previous["threat"] = level_now
         was, new_start = units.parse_time(previous.get("starts")), units.parse_time(alert.get("starts"))
         if (was and new_start and was - new_start >= STARTS_EARLIER and was > now and "owed" not in previous):
             when = f"from {fmt_time(alert.get('starts'))}" if new_start > now + STARTS_LATER else "now"
@@ -474,6 +477,8 @@ FREEZE_CHECK_HOUR = 15            # look at tonight's low once a day, mid-aftern
 FREEZE_QUIET_NIGHTS = 3          # only the first freezing night after this many milder nights
 RAIN_HOURS = (7, 22)             # rain/snow heads-ups only between 7 AM and 10 PM local
 RAIN_GAP_SECONDS = 3 * 3600      # at most one rain/snow heads-up every 3 hours
+_ICY_CODES = {56, 57, 66, 67}
+_SNOW_CODES = {71, 73, 75, 77, 85, 86}
 _WET_CODES = set(range(51, 68)) | set(range(71, 87)) | {95, 96, 99}
 
 
@@ -539,10 +544,13 @@ def _rain_soon(config: dict[str, Any], state: dict[str, Any], data: dict[str, An
         likely = (units.num(row.get("precipitation_probability")) or 0) >= 60
         if likely and (units.num(row.get("precipitation")) or 0) >= 0.2:
             state["rain_at"] = time.time()
-            temp = units.num(row.get("temperature_2m"))   # (0.0 °C is cold enough, not "no reading")
-            snowy = (units.num(row.get("snowfall")) or 0) > 0 or (temp is not None and temp <= 0.5)
-            kind = "🌨️ Snow" if snowy else "☔ Rain"
-            return f"{kind} likely to start in {config.get('name') or 'home'} within the hour."
+            code, where = units.num(row.get("weather_code")), config.get("name") or "home"
+            if code in _ICY_CODES:   # near freezing isn't snow by itself: ice is the one to know about
+                return f"🧊 Freezing rain likely to start in {where} within the hour. Roads and steps can turn icy."
+            temp = units.num(row.get("temperature_2m"))
+            snowy = ((units.num(row.get("snowfall")) or 0) > 0 or code in _SNOW_CODES
+                     or (code is None and temp is not None and temp <= 0.5))   # nothing better to go by
+            return f"{'🌨️ Snow' if snowy else '☔ Rain'} likely to start in {where} within the hour."
     return None
 
 
