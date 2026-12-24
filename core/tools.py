@@ -10,7 +10,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from . import cards, climate, http, insight, places, report, scorecard, settings, travel, visuals, water
+from . import cards, climate, http, insight, places, report, schemas, scorecard, settings, travel, visuals, water
 
 logger = logging.getLogger(__name__)
 
@@ -29,11 +29,50 @@ def _error(message: str, hint: str = "") -> str:
     return _dump(out)
 
 
+# What each tool takes: its schema's names, and lat/lon where it answers for a place
+_TAKES = {s["name"]: set(s["parameters"]["properties"]) for s in schemas.ALL}
+for _name, _names in _TAKES.items():
+    if "location" in _names and _name != "weather_places":
+        _names.update({"lat", "lon"})
+_STAND_INS = {"place": "location", "city": "location", "latitude": "lat", "longitude": "lon"}
+
+
+def _empty(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _understood(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    """The arguments under the names the tool knows. One it doesn't know is an error, never left out: a model asked for
+    {"place": "Kiev, Ukraine"} and got home's weather (12-23). Hermes doesn't check a plugin's names."""
+    takes = _TAKES[tool]
+    out = {k: v for k, v in args.items() if k in takes}
+    unknown = []
+    for key, value in args.items():
+        if key in takes or _empty(value):
+            continue
+        name = _STAND_INS.get(key, "")
+        if name not in takes:
+            unknown.append(f"'{key}'")
+        elif _empty(out.get(name)):
+            out[name] = value
+        elif str(out[name]).strip().casefold() != str(value).strip().casefold():
+            raise places.PlaceError(f"{name} is '{out[name]}' but {key} is '{value}', so nothing was looked up.",
+                                    f"Call it again with {name} only.")
+    if unknown:
+        names = ", ".join(schemas.names(tool))
+        raise places.PlaceError(f"{tool} doesn't take {' or '.join(unknown)}, so nothing was looked up.",
+                                f"It takes: {names}. Call it again with those names.")
+    if _empty(out.get("location")) and _empty(out.get("lat")) != _empty(out.get("lon")):
+        raise places.PlaceError("A place needs both lat and lon, so nothing was looked up.",
+                                "Or give location, like 'Des Moines, IA' or '41.59,-93.62'.")
+    return {k: v for k, v in out.items() if k not in {"lat", "lon"} or not _empty(v)}
+
+
 def safe(fn: Callable[[dict[str, Any]], dict[str, Any]]) -> Handler:
     @functools.wraps(fn)
     def wrapper(args: dict[str, Any] | None = None, **_kwargs: Any) -> str:
         try:
-            return _dump(fn(dict(args or {})))
+            return _dump(fn(_understood(fn.__name__, dict(args or {}))))
         except places.PlaceError as exc:
             return _error(str(exc), exc.hint)
         except http.FetchError as exc:

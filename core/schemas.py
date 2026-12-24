@@ -289,3 +289,8 @@ SCIENCE: dict[str, Any] = {
 
 ALL = (WEATHER, FORECAST, ALERTS, SEVERE, PLACES, RADAR, SATELLITE, AIR, HISTORY, CONFIDENCE, DISCUSSION,
        BEST_TIME, SCORECARD, TRAVEL, WATER, SCIENCE)
+
+
+def names(tool: str) -> list[str]:
+    """A tool's argument names, as the model reads them."""
+    return next(list(s["parameters"]["properties"]) for s in ALL if s["name"] == tool)
