@@ -280,6 +280,15 @@ def _gone(params: dict[str, Any]) -> bool:
     return bool(vtec) and all(_VTEC_GONE.match(str(v)) for v in vtec)
 
 
+# The NWS wraps its text at 66 characters, after a hyphen too ("low-\nlying"): with the lines put back together that
+# must read "low-lying", never "low- lying".
+_BROKEN_AT_HYPHEN = re.compile(r"(?<=\w)-[ \t]*\r?\n[ \t]*(?=\w)")
+
+
+def whole_words(raw: Any) -> str:
+    return _BROKEN_AT_HYPHEN.sub("-", str(raw or "")).strip()
+
+
 def normalize_alerts(data: Any, *, text_limit: int = 3000, replaced: bool = False) -> list[dict[str, Any]]:
     """Active alerts, de-duplicated (an update replaces the alert it references), most urgent first.
 
@@ -312,8 +321,7 @@ def normalize_alerts(data: Any, *, text_limit: int = 3000, replaced: bool = Fals
         event = str(p.get("event") or "Alert")
         nws_headline = (params.get("NWSheadline") or [None])[0]
         details = {k: ", ".join(map(str, params[k])) for k in _DETAIL_KEYS if params.get(k)}
-        description = (p.get("description") or "").strip()
-        instruction = (p.get("instruction") or "").strip()
+        description, instruction = whole_words(p.get("description")), whole_words(p.get("instruction"))
         out.append({
             "id": ident,
             "event": event,
