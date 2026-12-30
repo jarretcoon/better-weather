@@ -54,6 +54,10 @@ class FetchError(Exception):
         self.status = status
 
 
+class NoAnswer(FetchError):
+    """The host didn't answer at all (timeout, DNS, reset), as opposed to an answer that says no."""
+
+
 @dataclass(frozen=True)
 class Fetched:
     data: Any
@@ -145,7 +149,7 @@ def _attempt(url: str, params: Mapping[str, Any] | None, headers: Mapping[str, s
         return response
     if isinstance(last_error, FetchError):
         raise last_error
-    raise FetchError(url, f"network error: {type(last_error).__name__}: {last_error}")
+    raise NoAnswer(url, f"network error: {type(last_error).__name__}: {last_error}")
 
 
 def get_json(
