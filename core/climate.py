@@ -7,7 +7,13 @@ both are modelled, and answers mark those values as estimates and say which was 
 
 from __future__ import annotations
 
+import contextvars
+import functools
 import math
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import Future
 from datetime import date, timedelta
 from statistics import mean
 from typing import Any
@@ -191,7 +197,39 @@ def _f_to_c(f: float | None) -> float | None:
     return None if f is None else (f - 32) * 5 / 9
 
 
+# NOAA's ACIS usually answers in half a second, but some days takes 5 to 30 (12-30). Someone is waiting, so an answer
+# waits this long for the official numbers in all, and this long for the records once the rest is in.
+STATION_WAIT_S = 10.0
+RECORDS_WAIT_S = 3.0
+SLOW_STATION = ("NOAA's station records are slow to answer right now, so these are model estimates; "
+                "ask again in a few minutes for the official numbers")
+SLOW_RECORDS = "The record high and low are slow to load right now; ask again in a few minutes for them"
+
+
+def _soon(fn: Callable[..., Any], *args: Any) -> Future[Any]:
+    """fn(*args) on a thread of its own. One that takes too long is left to finish, so its answer is saved for the next
+    time; a daemon, so it never keeps the program from closing."""
+    future: Future[Any] = Future()
+    context = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            future.set_result(context.run(fn, *args))
+        except BaseException as exc:
+            future.set_exception(exc)
+
+    threading.Thread(target=run, name="better-weather-history", daemon=True).start()
+    return future
+
+
+def _official_station(place: Place, today: date) -> tuple[str, str] | None:
+    point = nws.point(place.lat, place.lon)
+    return acis.station_for([s["id"] for s in nws.stations(point)], today) if point else None
+
+
+@http.interactive()
 def history(place: Place, start_text: Any, end_text: Any, units_: str) -> dict[str, Any]:
+    """What the weather was, day by day. ``later`` names what was too slow to wait for ("station", "records")."""
     tz = units.zone(place.timezone)
     today = now_utc().astimezone(tz).date()
     start = parse_day(start_text, today)
@@ -211,15 +249,21 @@ def history(place: Place, start_text: Any, end_text: Any, units_: str) -> dict[s
     # 1) Official station record (US).
     station: tuple[str, str] | None = None
     observed: dict[str, dict[str, float | None]] = {}
+    records: Future[Any] | None = None
+    later: list[str] = []
     if place.maybe_us:
+        until = time.monotonic() + STATION_WAIT_S
         try:
-            point = nws.point(place.lat, place.lon)
-            if point:
-                icaos = [s["id"] for s in nws.stations(point)]
-                station = acis.station_for(icaos, today)
+            station = _soon(_official_station, place, today).result(STATION_WAIT_S)
             if station:
-                observed = acis.daily(station[0], start, end)
+                daily = _soon(acis.daily, station[0], start, end)
+                if start == end:
+                    records = _soon(functools.partial(acis.records, station[0], start, current_year=today.year))
+                observed = daily.result(max(0.0, until - time.monotonic()))
                 sources.append(f"NOAA station records (ACIS), {station[1]}")
+        except (TimeoutError, http.NoAnswer):
+            later.append("station")
+            notes.append(SLOW_STATION)
         except http.FetchError as exc:
             notes.append(f"Station records unavailable ({exc}); using model estimates")
 
@@ -279,11 +323,14 @@ def history(place: Place, start_text: Any, end_text: Any, units_: str) -> dict[s
         normal = observed.get(start.isoformat()) or {}
         comp: dict[str, Any] = {"normal_high": temp(_f_to_c(normal.get("normal_high_f"))),
                                 "normal_low": temp(_f_to_c(normal.get("normal_low_f")))}
-        if station:
+        if records:
+            rec = {}
             try:
-                rec = acis.records(station[0], start, current_year=today.year)
+                rec = records.result(RECORDS_WAIT_S if not later else 0)
+            except (TimeoutError, http.NoAnswer):
+                later.append("records")
+                notes.append(SLOW_RECORDS)
             except http.FetchError as exc:
-                rec = {}
                 notes.append(f"Records unavailable ({exc})")
             if rec:
                 comp["record_high"] = f"{temp(_f_to_c(rec['record_high_f']))}° in {rec['record_high_year']}"
@@ -295,7 +342,7 @@ def history(place: Place, start_text: Any, end_text: Any, units_: str) -> dict[s
                     comp["this_day_set_the_record_high"] = True
                 if day_low is not None and day_low <= rec["record_low_f"] and start.year < today.year:
                     comp["this_day_set_the_record_low"] = True
-        else:
+        elif not later:
             notes.append("Normals and records are only available for US places so far")
         if days_out and days_out[0].get("high") is not None and comp.get("normal_high") is not None:
             comp["high_vs_normal"] = days_out[0]["high"] - comp["normal_high"]
@@ -315,4 +362,6 @@ def history(place: Place, start_text: Any, end_text: Any, units_: str) -> dict[s
             "precip_total": rain(precip_total)}.items() if v is not None}
     if notes:
         result["notes"] = notes
+    if later:
+        result["later"] = later
     return result

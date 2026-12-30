@@ -44,13 +44,16 @@ def candidates(icao: str) -> list[str]:
 
 
 def station_for(icaos: list[str], today: date) -> tuple[str, str] | None:
-    """(ACIS station id, name) for the first nearby station ACIS has temperatures for."""
+    """(ACIS station id, name) for the first nearby station ACIS has temperatures for. When ACIS doesn't answer at all,
+    that's raised at once: asking it about five more ids only adds up the timeouts."""
     probe_day = (today - timedelta(days=2)).isoformat()
     for icao in icaos[:3]:
         for sid in candidates(icao):
             try:
                 data = _call({"sid": sid, "sdate": probe_day, "edate": probe_day, "elems": "maxt"},
                              ttl=30 * 24 * 3600)
+            except http.NoAnswer:
+                raise
             except http.FetchError:
                 continue
             if data.get("data"):
