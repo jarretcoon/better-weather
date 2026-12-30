@@ -156,7 +156,7 @@ def discussion(place: Place, clock: str) -> dict[str, Any]:
         raise http.FetchError(listing.url, f"no forecast discussion found for {office}")
     latest = graph[0]
     product = http.get_json(f"{nws.BASE}/products/{latest['id']}", ttl=24 * 3600, max_stale=24 * 3600)
-    text = str((product.data or {}).get("productText") or "")
+    text = nws.whole_words((product.data or {}).get("productText"))
     issued = units.parse_time(latest.get("issuanceTime"))
     tz = units.zone(point.get("timeZone") or place.timezone)
     now = now_utc().astimezone(tz)
