@@ -1,8 +1,11 @@
 """Every tool hands the chat a finished card (0.10.0): before, only now, forecast and alerts did, and the AI made up
 its own layout for storm risk, air, history, confidence, best times, travel, water and storm science."""
 
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
 import pytest
-from better_weather.core import cards, display, insight
+from better_weather.core import cards, display, insight, units
 
 PLACE = {"name": "Des Moines, IA"}
 STORM = ("* WHAT...Heavy snow expected. Total\nsnow accumulations between 3 and 6 inches.\n\n* WHERE...Portions of "
@@ -90,6 +93,31 @@ def test_storm_risk_names_the_days_and_never_clears_what_it_couldnt_read():
     assert "No watches" not in unread and "Don't take this as an all-clear" in unread
     small_hours = outlook[0] | {"valid_from": "yesterday 7 PM", "valid_to": "6 AM"}
     assert "**Until 6 AM**" in cards.severe_card({"place": PLACE, "spc_outlook": [small_hours]}, True, [])
+
+
+@pytest.mark.parametrize("zone", ["America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles"])
+@pytest.mark.parametrize("start", [datetime(2027, 1, 1, tzinfo=UTC), datetime(2027, 7, 1, tzinfo=UTC)])
+def test_storm_days_have_the_right_name_around_the_clock(zone, start):
+    """An outlook day runs from 12Z to 12Z and comes out at 06Z (day 1), 07Z (day 2), about 08:30Z (day 3)."""
+    tz = ZoneInfo(zone)
+    for half_hours in range(96):
+        utc = start + timedelta(minutes=30 * half_hours)
+        now, seen = utc.astimezone(tz), {}
+        for n, out_at in ((1, 6.0), (2, 7.0), (3, 8.5)):
+            issued = utc - timedelta(hours=out_at)
+            begins = issued.replace(hour=12, minute=0) + timedelta(days=n - 1)
+            if begins in seen:  # left out by spc.risk_at: a newer one is about this day
+                continue
+            ends = begins + timedelta(days=1)
+            seen[begins] = cards._risk_day({"day": n, "valid_from": units.day_clock(begins.astimezone(tz), "12h", now),
+                                            "valid_to": units.day_clock(ends.astimezone(tz), "12h", now)})
+        for begins, name in seen.items():
+            noon = (begins + timedelta(hours=6)).astimezone(tz)
+            ahead = (noon.date() - now.date()).days
+            right = {-1: f"Until {units.clock((begins + timedelta(days=1)).astimezone(tz), '12h')}", 0: "Today",
+                     1: "Tomorrow"}.get(ahead, f"{noon:%a}")
+            assert name == right, f"{now:%a %H:%M} {zone}"
+        assert len(set(seen.values())) == len(seen)
 
 
 def test_the_other_cards():
