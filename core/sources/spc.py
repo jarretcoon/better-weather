@@ -41,8 +41,10 @@ def _prob(label: Any) -> float | None:
 
 
 def risk_at(lat: float, lon: float) -> dict[str, Any]:
-    """Day 1-3 categorical risk at the point, plus day-1 tornado/wind/hail odds."""
+    """Day 1-3 categorical risk at the point, plus day-1 tornado/wind/hail odds. `replaced`: days left out because a
+    newer outlook is about the same day."""
     days: list[dict[str, Any]] = []
+    replaced: list[int] = []
     notes: list[str] = []
     errors: list[http.FetchError] = []
     for day in (1, 2, 3):
@@ -54,6 +56,11 @@ def risk_at(lat: float, lon: float) -> dict[str, Any]:
             continue
         features = (fetched.data or {}).get("features") or []
         valid = (features[0].get("properties") or {}) if features else {}
+        # Each night the SPC issues a new day 1 (about 06Z), then a new day 2 (07Z), then a new day 3 (an hour or more
+        # later). Until then yesterday's day 3 is about the same day as the new day 2: two risks for one "Tomorrow".
+        if valid.get("EXPIRE_ISO") and any(d["valid_to"] == valid["EXPIRE_ISO"] for d in days):
+            replaced.append(day)
+            continue
         best: tuple[int, str, str] = (0, "NONE", "No thunderstorms expected")
         for props in _containing(fetched.data, lat, lon):
             label = str(props.get("LABEL") or "").upper()
@@ -92,4 +99,4 @@ def risk_at(lat: float, lon: float) -> dict[str, Any]:
         days.append(entry)
     if not days:  # nothing was checked: a failure, not an empty answer that reads as "no risk"
         raise errors[-1]
-    return {"days": days, "notes": notes, "source": "NOAA Storm Prediction Center"}
+    return {"days": days, "replaced": replaced, "notes": notes, "source": "NOAA Storm Prediction Center"}
