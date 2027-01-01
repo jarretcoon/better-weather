@@ -1,7 +1,10 @@
 import json
+from types import SimpleNamespace
 
 import httpx
-from better_weather.core import http
+import pytest
+from better_weather.core import http, report
+from better_weather.core.places import Place
 from better_weather.core.sources import nws, spc
 
 
@@ -50,10 +53,10 @@ def _square(cx, cy, r):
     return [[[cx - r, cy - r], [cx + r, cy - r], [cx + r, cy + r], [cx - r, cy + r], [cx - r, cy - r]]]
 
 
-def _outlook(*features):
+def _outlook(*features, on=15):
     return {"features": [{"type": "Feature", "properties": {
-        "LABEL": label, "LABEL2": label2, "VALID_ISO": "2026-11-15T12:00:00+00:00",
-        "EXPIRE_ISO": "2026-11-16T12:00:00+00:00"},
+        "LABEL": label, "LABEL2": label2, "VALID_ISO": f"2026-11-{on}T12:00:00+00:00",
+        "EXPIRE_ISO": f"2026-11-{on + 1}T12:00:00+00:00"},
         "geometry": {"type": "Polygon", "coordinates": geom}} for label, label2, geom in features]}
 
 
@@ -68,7 +71,7 @@ def test_spc_risk_is_checked_at_the_exact_point():
                                   ("SIGN", "Significant", _square(lon, lat, 1))),
         "day1otlk_wind": _outlook(("0.15", "15%", _square(lon, lat, 2))),
         "day1otlk_hail": _outlook(),
-        "day2otlk_cat": _outlook(("MRGL", "Marginal", _square(lon + 10, lat, 1))),
+        "day2otlk_cat": _outlook(("MRGL", "Marginal", _square(lon + 10, lat, 1)), on=16),
         "day3otlk_cat": _outlook(),
     }
 
@@ -85,3 +88,41 @@ def test_spc_risk_is_checked_at_the_exact_point():
     assert day1["hazards"]["wind"]["chance_within_25_miles_pct"] == 15
     assert day1["hazards"]["hail"]["chance_within_25_miles_pct"] == 0
     assert day2["category"] == "NONE" and day3["category"] == "NONE"
+
+
+@pytest.mark.parametrize(("out", "days", "replaced"), [
+    ((15, 16, 17), [(1, "SLGT"), (2, "ENH"), (3, "MDT")], []),
+    ((16, 16, 17), [(1, "SLGT"), (3, "MDT")], [2]),  # about 1 AM Eastern: a new day 1, the rest still yesterday's
+    ((16, 17, 17), [(1, "SLGT"), (2, "ENH")], [3]),  # about 2 AM: a new day 2 as well (2027-01-01: "Tomorrow" twice)
+])
+def test_two_outlooks_about_one_day_are_told_once_and_the_newer_one_counts(out, days, replaced):
+    lon, lat = -93.6, 41.6
+    here = _square(lon, lat, 1)
+    outlooks = {"day1otlk_cat": _outlook(("SLGT", "Slight", here), on=out[0]),
+                "day2otlk_cat": _outlook(("ENH", "Enhanced", here), on=out[1]),
+                "day3otlk_cat": _outlook(("MDT", "Moderate", here), on=out[2])}
+
+    def handler(request):
+        name = request.url.path.rsplit("/", 1)[-1].replace(".nolyr.geojson", "")
+        return httpx.Response(200, content=json.dumps(outlooks.get(name) or _outlook()).encode())
+
+    http.set_transport_for_tests(httpx.MockTransport(handler))
+    risk = spc.risk_at(lat, lon)
+    assert [(d["day"], d["category"]) for d in risk["days"]] == days
+    assert risk["replaced"] == replaced
+
+
+def test_a_replaced_outlook_is_not_reported_as_unchecked(monkeypatch):
+    def risk_at(lat, lon):
+        return {"days": [{"day": n, "category": "NONE", "risk": "No thunderstorms", "level": 0} for n in found],
+                "replaced": replaced, "notes": []}
+
+    monkeypatch.setattr(report, "_nws_lookup", lambda place, notes: ({"tz": "America/Chicago"}, True))
+    monkeypatch.setattr(report.nws, "alerts_at", lambda lat, lon: SimpleNamespace(data={"features": []}, stale=False))
+    monkeypatch.setattr(report.openmeteo, "forecast", lambda *a, **k: SimpleNamespace(data={}, stale=False))
+    monkeypatch.setattr(report.spc, "risk_at", risk_at)
+    place = Place(name="Des Moines, IA", lat=41.6, lon=-93.6, country="US", timezone="America/Chicago")
+    found, replaced = (1, 2), [3]
+    assert "day 3" not in json.dumps(report.severe(place, "us", "12h")).lower()
+    found, replaced = (1, 2), []  # not read at all: that is said
+    assert "the day 3 SPC outlook" in json.dumps(report.severe(place, "us", "12h"))

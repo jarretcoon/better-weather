@@ -900,7 +900,7 @@ def severe(place: Place, units_: str, clock: str) -> dict[str, Any]:
     if al is not None and iem.is_copy(al.data):
         notes.append(COPY_NOTE)
     if in_spc_area:
-        got = {d.get("day") for d in (risk or {}).get("days", [])}
+        got = {d.get("day") for d in (risk or {}).get("days", [])} | set((risk or {}).get("replaced", []))
         if not got:
             failed.append(NO_SPC)
         else:
