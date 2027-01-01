@@ -36,9 +36,10 @@ STRONG_GUST = {"mph": 40, "km/h": 65}
 
 
 def _risk_day(day: dict[str, Any]) -> str:
-    """Which day an outlook is about, from its own times: day 1 is "Today", or "Until 6 AM" in the small hours."""
+    """Which day an outlook is about, from its own times: day 1 is "Today", "Until 6 AM" in the small hours, or
+    "Tomorrow" on a late evening out west (the new day 1 comes out at 06Z, 10 PM Pacific)."""
     begins = _day_and_clock(str(day.get("valid_from") or ""))[0]
-    if day.get("day") == 1:
+    if day.get("day") == 1 and begins != "tomorrow":
         to = str(day.get("valid_to") or "")
         return "Today" if not to or _day_and_clock(to)[0] else f"Until {to}"
     return begins[:1].upper() + begins[1:] if begins else "Today"
